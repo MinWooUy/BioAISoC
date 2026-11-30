@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editor / tam
+.vscode/
+*.bak
+*.bak[0-9]*
+~*.tmp
+
+# Quartus: chi giu nguon, .sdc va .qsf sach (them bang git add -f khi can)
+db/
+incremental_db/
+output_files/
+simulation/
+*.qws
+*.qpf
+*.qsf
+
+# ModelSim / Icarus
+modelsim.ini
+transcript
+work/
+rtl_work/
+*.wlf
+*.vstf
+*.vcd
+sim/out/
+rtl/accel/cnn1d/sim/out/
+
+# Binary build
+*.exe
+*.o
+build/
+
+# Du lieu va ket qua lon
+ml/data/
+results/**/*.pt
+results/**/*.npz
+results/**/*.ckpt
