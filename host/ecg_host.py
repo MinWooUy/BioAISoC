@@ -230,8 +230,9 @@ class Accelerator:
             raise ValueError(f"CONFIG_POST cần đúng {self.array_cols} shift, một cho mỗi cột PE")
 
         for shift in shifts:
-            if not -128 <= shift <= 127:
-                raise ValueError(f"Shift INT8 không hợp lệ: {shift}")
+            # Hợp đồng hw_contract.h: shift trong [0, 31], không có shift âm (dịch trái)
+            if not 0 <= shift <= 31:
+                raise ValueError(f"Shift ngoài hợp đồng [0, 31]: {shift}")
         # Một shift cho mỗi cột PE, rồi một byte relu.
         payload = bytes(value & 0xFF for value in shifts)
         payload += bytes((1 if relu else 0,))
