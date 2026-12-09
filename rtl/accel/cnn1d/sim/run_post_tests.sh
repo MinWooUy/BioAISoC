@@ -16,7 +16,7 @@ cases += [(rng.randrange(-2**31,2**31),rng.randrange(-128,128),rng.randrange(2))
 with open(sys.argv[1], 'w') as f:
     for a,s,r in cases:
         v=a
-        v=(v+(1<<(s-1)))>>s if s>0 else v<<(-s)
+        v=(v+(1<<(s-1)))>>s if s>0 else v  # s <= 0: giu nguyen acc (hw_contract.h)
         v=max(0 if r else -127,min(127,v))
         f.write(f'{a} {s} {r} {v}\n')
 print(f'Generated {len(cases)} integer golden cases')

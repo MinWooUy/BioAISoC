@@ -10,7 +10,7 @@ module conv1d_post_process #(
 )(
     input wire i_clk, i_reset, i_valid,
     input wire [ROWS*COLS*32-1:0] i_tile,
-    input wire [COLS*8-1:0] i_shift, // signed: k + a_in - a_out
+    input wire [COLS*8-1:0] i_shift, // hop dong: 0..31 (hw_contract.h); <= 0 giu nguyen acc, >= 32 ra 0
     input wire i_relu,
     input wire [ROW_W-1:0] i_active_rows,
     input wire [COL_W-1:0] i_active_cols,
@@ -20,15 +20,15 @@ module conv1d_post_process #(
 );
     // (acc + 2^(s-1)) >>> s on a 64-bit value, built from
     // floor((floor(acc / 2^(s-1)) + 1) / 2), so no wide rounding constant.
+    // Same as hw_rshift_round in hw_contract.h: shift <= 0 keeps acc
+    // (no left shift), shift >= 32 gives 0.
     function [7:0] quantize;
         input signed [31:0] acc;
         input signed [7:0] shift;
         input relu;
         reg signed [32:0] half;
         reg [4:0] amt;
-        reg [2:0] left;
-        reg signed [38:0] wide;
-        reg signed [38:0] value;
+        reg signed [32:0] value;
         begin
             if (shift > 0) begin
                 // Any 32-bit acc rounds to 0 once shift >= 32.
@@ -38,21 +38,10 @@ module conv1d_post_process #(
                     half = acc >>> amt;
                     value = (half + 33'sd1) >>> 1;
                 end
-            end else if (shift < 0) begin
-                // Any nonzero integer shifted >= 8 already saturates INT8.
-                if (shift <= -8) begin
-                    if (acc > 0) value = 127;
-                    else if (acc < 0) value = -127;
-                    else value = 0;
-                end else begin
-                    left = 3'd0 - shift[2:0];
-                    wide = acc;
-                    value = wide <<< left;
-                end
             end else value = acc;
             if (relu && value < 0) value = 0;
-            if (value > 39'sd127) value = 127;
-            if (value < -39'sd127) value = -127;
+            if (value > 33'sd127) value = 127;
+            if (value < -33'sd127) value = -127;
             quantize = value[7:0];
         end
     endfunction

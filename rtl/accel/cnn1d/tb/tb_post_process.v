@@ -42,14 +42,10 @@ module tb_post_process;
         reg signed [63:0] value;
         begin
             value = {{32{acc[31]}},acc};
+            // hw_rshift_round (hw_contract.h): sh <= 0 giu nguyen acc, khong dich trai
             if (sh > 0) begin
                 if (sh >= 34) value = 0;
                 else value = (value + (64'sd1 <<< (sh-1))) >>> sh;
-            end else if (sh < 0) begin
-                if (sh <= -8) begin
-                    if (value > 0) value = 127;
-                    else if (value < 0) value = -127;
-                end else value = value <<< (-sh);
             end
             if (rl && value < 0) value = 0;
             if (value > 127) value = 127;
