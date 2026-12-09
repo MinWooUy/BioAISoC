@@ -5,10 +5,12 @@
 	- Vẽ đồ thị Pareto (GOPs, Area/Energy)
 */
 
-#ifdef PPA_TYPES
+#ifndef PPA_TYPES
 #define PPA_TYPES
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
 
 // Hệ số hiệu chuẩn (lấy từ RTL sim / Synthesis / Power Analyzer)
 typedef struct{
