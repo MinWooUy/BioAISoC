@@ -26,7 +26,31 @@ static void read_bin(const char* path, void* dst, size_t bytes){
   fclose(f);
 }
 
+// Từ chối model có shift/preshift ngoài miền hợp đồng [0, HW_SHIFT_MAX]
+static int check_shift_contract(void){
+  int bad = 0;
+  for(int i = 0; i < MODEL_NUM_LAYERS; i++){
+    const LayerConfig* L = &MODEL_LAYERS[i];
+    for(int o = 0; o < L->cout; o++){
+      if(L->shift && !hw_shift_is_valid(L->shift[o])){
+        fprintf(stderr, "%s: shift[%d] = %d ngoai [0, %d]\n", L->name, o, L->shift[o], HW_SHIFT_MAX);
+        bad = 1;
+      }
+      if(L->preshift && !hw_shift_is_valid(L->preshift[o])){
+        fprintf(stderr, "%s: preshift[%d] = %d ngoai [0, %d]\n", L->name, o, L->preshift[o], HW_SHIFT_MAX);
+        bad = 1;
+      }
+    }
+  }
+  return bad;
+}
+
 int main(void){
+  if(check_shift_contract()){
+    printf("RESULT: FAIL (shift ngoai hop dong)\n");
+    return 1;
+  }
+
   static int8_t buf_a[8192], buf_b[8192];
   static uint16_t gap_buf[64];
   int8_t z_q[360], rr_q[4];

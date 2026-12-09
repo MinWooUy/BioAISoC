@@ -16,7 +16,13 @@
 
   Bit - accurate Arithmetic
     - Requantization: Phần cứng không dùng hệ số nhân 'M' mà dùng dịch phải làm tròn theo từng kênh:
+        shift/preshift hợp lệ trong [0, HW_SHIFT_MAX]. KHÔNG có shift âm (không dịch trái).
+        Hàm hw_rshift_round chốt cả giá trị ngoài miền để khớp RTL: s <= 0 -> giữ nguyên acc,
+        s >= 32 -> 0 (giống conv1d_post_process.v và rsr40 trong conv1d_layer_top.v).
     - Activation & Clamp: Gộp ReLU và bão hòa trong đoạn [0, 127]
+        Đường layer luôn bật ReLU (conv1d_layer_top.v nối cứng i_post_relu = 1'b1).
+        Chế độ tắt ReLU [-127, 127] của conv1d_post_process.v chỉ dùng qua lệnh CONFIG_POST cũ,
+        chưa thuộc hợp đồng này.
     - ArgMax: Khi hòa (tie), chọn chỉ số nhỏ nhất
     - FC1 đặc biệt (F_ROW_COMBINE | F_GAP_IN): Tính riêng nhánh GAP(acc_g), dịch phải bằng preshift,
         sau đó cộng với nhánh RR (acc_r) và bias, rồi dịch phải bằng shift và clamp [0, 127]
@@ -32,11 +38,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define F_NONE 0x00u        // Xuất INT32, không Requant/ReLU
-#define F_OUT_INT32 0x01u   // Ghi thêm 1 byte argmax sau mảng logits
-#define F_ARGMAX 0x02u      // Gộp 3 hàng PE (GAP_lo, GAP_hi, AUX/RR)
-#define F_ROW_COMBINE 0x04u // Đọc đầu vào từ thanh ghi GAP on-chip
-#define F_GAP_IN 0x08u
+#define F_NONE 0x00u        // Layer thường: Requant + ReLU + clamp INT8
+#define F_OUT_INT32 0x01u   // Xuất INT32, không Requant/ReLU
+#define F_ARGMAX 0x02u      // Ghi thêm 1 byte argmax sau mảng logits
+#define F_ROW_COMBINE 0x04u // Gộp 3 hàng PE (GAP_lo, GAP_hi, AUX/RR)
+#define F_GAP_IN 0x08u      // Đọc đầu vào từ thanh ghi GAP on-chip
+
+// Shift/preshift tối đa của hợp đồng (RTL coi mọi s >= 32 là ra 0)
+#define HW_SHIFT_MAX 31
 
 /*
   Làm tròn kiểu Round Half Up
@@ -52,18 +61,25 @@
   Step 3:
     step2 >> s
 
-  Chỉ thực hiện dịch bit và làm tròn khi số bit dịch > 0
+  Chỉ thực hiện dịch bit và làm tròn khi 0 < s < 32
+  - s <= 0 : giữ nguyên acc (shift âm không hợp lệ, xem hw_shift_is_valid)
+  - s >= 32: trả 0 như RTL (đồng thời tránh dịch 1LL quá 63 bit, là undefined behavior)
   - scale (s): Thám số thu nhỏ ACC
   - acc: Giá trị tích lũy (INT32) -
 */
 static inline int64_t hw_rshift_round(int64_t acc, int8_t s)
 {
-  if (s > 0)
-  {
-    return (acc + (1LL << (s - 1))) >> s;
-  }
+  if (s <= 0)
+    return acc;
+  if (s >= 32)
+    return 0;
+  return (acc + (1LL << (s - 1))) >> s;
+}
 
-  return acc;
+// Shift/preshift có nằm trong miền hợp đồng [0, HW_SHIFT_MAX] không
+static inline bool hw_shift_is_valid(int8_t s)
+{
+  return s >= 0 && s <= HW_SHIFT_MAX;
 }
 
 static inline int8_t hw_relu_clamp_i8(int64_t val)
@@ -103,8 +119,8 @@ typedef struct
   // Con trỏ dữ liệu đã lượng tử hóa
   const int8_t *weights;  //[Cout * K_len]
   const int32_t *bias;    // [Cout]
-  const int8_t *shift;    // [Cout] (NULL nếu F_OUT_INT32)
-  const int8_t *preshift; // [Cout] (chỉ dùng cho F_ROW_COMBINE, còn lại NULL)
+  const int8_t *shift;    // [Cout] (NULL nếu F_OUT_INT32), mỗi phần tử trong [0, HW_SHIFT_MAX]
+  const int8_t *preshift; // [Cout] (chỉ dùng cho F_ROW_COMBINE, còn lại NULL), trong [0, HW_SHIFT_MAX]
 } LayerConfig;
 
 typedef struct

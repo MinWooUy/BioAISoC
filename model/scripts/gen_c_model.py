@@ -43,6 +43,11 @@ def load_ecg_from_header(weights_h_path: Path):
             L["bias"]     = parse_c_array(header, "int32_t", "FC2_B")
             L["shift"]    = None
             L["preshift"] = None
+        # Hợp đồng hw_contract.h: shift/preshift trong [0, 31], không có shift âm
+        for key in ("shift", "preshift"):
+            arr = L[key]
+            if arr is not None and (arr.min() < 0 or arr.max() > 31):
+                raise ValueError(f"{L['name']}: {key} ngoài [0, 31] (min={arr.min()}, max={arr.max()})")
         layers.append(L)
     return layers
 
