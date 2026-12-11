@@ -34,6 +34,10 @@ rtl/accel/cnn1d/sim/out/
 *.o
 build/
 
+# Report
+report/
+docs/figures/
+
 # Du lieu va ket qua lon
 ml/data/
 results/**/*.pt

@@ -20,7 +20,7 @@ sim/               unit/, accel/, soc/, vectors/
 sw/                firmware: bsp/, drivers/, apps/
 host/              công cụ PC qua UART
 ml/                huấn luyện: ecg/, ppg/, quant/, export/
-model/             c_ref/ (golden bit-exact), perf/ (mô hình thời gian giải tích)
+model/             c_ref/ (golden bit-exact), perf/ (tile planner + mô hình thời gian), common/ (debug.h, in bảng), test/
 dse/               quét cấu hình, kết quả PPA
 docs/              spec, memory map, quyết định thiết kế
 results/           chỉ giữ tóm tắt
