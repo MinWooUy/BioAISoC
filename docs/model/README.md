@@ -11,7 +11,7 @@ Toàn bộ `model/` dùng chung **một hợp đồng phần cứng duy nhất**
 1. **Nhánh 1 — Kiểm chứng chức năng (`c_ref/`)**: chạy inference bit-exact bằng C để đối chiếu với golden vector và RTL/FPGA.
 2. **Nhánh 2 — Đánh giá hiệu năng & DSE (`perf/` + `test/`)**: chia ô (tiling) và ước lượng chu kỳ khớp RTL, sau đó quét kích thước mảng PE để khảo sát không gian thiết kế (DSE).
 
-Dữ liệu đầu vào của cả hai nhánh: `model/scripts/gen_c_model.py` đọc `export/weights.h` và sinh `model/ecg/generated/` (`model_graph.h` + `model_weights.h`) theo kiểu dữ liệu của `hw_contract.h`. Nhánh 1 (`c_ref`) dùng cả trọng số; nhánh 2 chỉ đọc các trường kích thước trong `MODEL_LAYERS[]` (`LayerConfig`), trọng số vẫn được include qua `model_graph.h` nhưng không dùng. `model/common/` (`debug.h`, `table_print.*`) dùng chung cho cả hai.
+Dữ liệu đầu vào của cả hai nhánh: `model/scripts/gen_c_model.py` đọc `ml/export/ecg_seminar/weights.h` (hoặc `--export <thư mục>`) và sinh `model/ecg/generated/` (`model_graph.h` + `model_weights.h`) theo kiểu dữ liệu của `hw_contract.h`. Nhánh 1 (`c_ref`) dùng cả trọng số; nhánh 2 chỉ đọc các trường kích thước trong `MODEL_LAYERS[]` (`LayerConfig`), trọng số vẫn được include qua `model_graph.h` nhưng không dùng. `model/common/` (`debug.h`, `table_print.*`) dùng chung cho cả hai.
 
 Luồng dữ liệu của nhánh 2:
 
@@ -29,8 +29,8 @@ Luồng dữ liệu của nhánh 2:
 | `model/common/include/table_print.h`<br>`model/common/src/table_print.cpp` | Thư viện in bảng thống nhất ra 3 định dạng `TEXT`, `MD`, `CSV` | Xem hướng dẫn chi tiết tại [`table_print.md`](table_print.md). |
 | `model/c_ref/include/hw_contract.h` | **Single Source of Truth**: kiểu dữ liệu, layout bộ nhớ, toán tử bit-exact, `LayerConfig`, `HwParams`, cờ `F_*` | Xem đặc tả đầy đủ tại [`hw_contract.md`](hw_contract.md). |
 | `model/c_ref/src/ops_ref.c` | Hàm `run_layer_ref(...)` thực thi 1 layer Conv1D / Pool / GAP / FC1 (`row_combine`) / FC2 (`int32 + argmax`) | Bit-exact với RTL `conv1d_layer_top`. |
-| `model/c_ref/src/main.c` | Chương trình kiểm chứng toàn mạng ECG trên vector `export/golden/` | Tự kiểm tra hợp đồng `shift/preshift ∈ [0, 31]` trước khi chạy. |
-| `model/scripts/gen_c_model.py` | Chuyển đổi `export/weights.h` sang `model_weights.h` và `model_graph.h` | Tự động transpose weight `[Cout][Cin][Kw]` → `[Cout][Kw][Cin]` và kiểm tra miền shift. |
+| `model/c_ref/src/main.c` | Chương trình kiểm chứng toàn mạng ECG trên vector golden (`argv[1]`, mặc định `ml/export/ecg_seminar/golden/`) | Tự kiểm tra hợp đồng `shift/preshift ∈ [0, 31]` trước khi chạy. |
+| `model/scripts/gen_c_model.py` | Chuyển đổi `<export>/weights.h` (mặc định `ml/export/ecg_seminar/`) sang `model_weights.h` và `model_graph.h` | Tự động transpose weight `[Cout][Cin][Kw]` → `[Cout][Kw][Cin]` và kiểm tra miền shift. |
 | `model/ecg/generated/` | File sinh tự động: `model_graph.h` (6 layer ECG) và `model_weights.h` | **Không sửa tay**; sửa ở `gen_c_model.py` rồi chạy lại generator. |
 | `model/ppg/` | Thư mục chờ cho workload PPG | Hiện mới là placeholder, sẽ theo cùng cấu trúc `generated/` như `model/ecg/`. |
 | `model/perf/include/tile_planner.h`<br>`model/perf/src/tile_planner.cpp` | Chia ô (`plan_layer`) khớp đúng logic RTL `conv1d_layer_top` / `fmap_writer` | Gom các ô của 1 layer thành tối đa 4 nhóm `TileShape`. |
@@ -93,7 +93,13 @@ g++ -std=c++17 -Wall -Wextra -static \
 
 ### 3.4. Chạy Golden C Reference (`c_ref`)
 
-Yêu cầu đã có dữ liệu vector mẫu tại `export/golden/` (xem [`origin.md`](../origin.md) về nguồn gốc thư mục `export/`).
+Yêu cầu đã có vector golden tại `ml/export/ecg_seminar/golden/` (không commit). Lấy bằng:
+
+```bash
+SEMINAR_ROOT=<repo seminar> bash scripts/fetch_seminar_export.sh   # ~3,9 MB, kiểm SHA-256 theo manifest
+```
+
+Nguồn gốc dữ liệu: xem [`origin.md`](../origin.md). Dùng bộ golden khác: `./build/sim_ecg.exe <thư mục golden>`.
 
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$PATH"
@@ -101,14 +107,17 @@ mkdir -p build
 g++ -O2 -DDBG \
     -Imodel/c_ref/include -Imodel/common/include -Imodel/ecg/generated \
     model/c_ref/src/ops_ref.c model/c_ref/src/main.c \
-    -o build/sim_ecg.exe && ./build/sim_ecg.exe
+    -o build/sim_ecg.exe && ./build/sim_ecg.exe          # in RESULT: PASS
 ```
 
-### 3.5. Sinh lại header trọng số & đồ thị mạng từ `export/weights.h`
+### 3.5. Sinh lại header trọng số & đồ thị mạng từ `weights.h`
 
 ```bash
-python model/scripts/gen_c_model.py
+python model/scripts/gen_c_model.py                                 # mặc định ml/export/ecg_seminar/weights.h
+python model/scripts/gen_c_model.py --export ml/export/<model mới>  # model tự train, cùng định dạng
 ```
+
+Chạy `python` này trước khi thêm MSYS2 vào `PATH` (python của MSYS2 không có numpy).
 
 ---
 

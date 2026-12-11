@@ -28,7 +28,7 @@ Tài liệu này mô tả chi tiết hợp đồng toán học, bố trí bộ n
   - Với layer đầu tiên (`conv0`, `Kw = 7`), chương trình gọi (`main.c`) tự đệm `3` số `0` ở đầu và cuối trước khi chạy.
 - **Weight — `[Cout][K]` với `K = Kw * Cin`:**
   - Chỉ số phẳng: `w_idx = o * K + (j * Cin + i)` với `0 <= j < Kw`, `0 <= i < Cin`.
-  - Lưu ý: `export/weights.h` lưu trọng số Conv theo thứ tự `[Cout][Cin][Kw]`; script `gen_c_model.py` tự động chuyển vị (`transpose(0, 2, 1)`) sang `[Cout][Kw][Cin]` rồi trải phẳng thành `[Cout * K]`.
+  - Lưu ý: `weights.h` của thư mục export (mặc định `ml/export/ecg_seminar/`) lưu trọng số Conv theo thứ tự `[Cout][Cin][Kw]`; script `gen_c_model.py` tự động chuyển vị (`transpose(0, 2, 1)`) sang `[Cout][Kw][Cin]` rồi trải phẳng thành `[Cout * K]`.
 - **Ánh xạ Fully Connected (FC) lên mảng PE Conv1D:**
   - FC dùng chung kiến trúc mảng PE với Conv1D bằng cách đặt `Kw = 1` và `k_len = Cin`.
 
@@ -148,7 +148,7 @@ typedef struct {
 
 ## 4. Mạng ECG hiện tại (`model/ecg/generated/model_graph.h`)
 
-Được sinh tự động bởi `model/scripts/gen_c_model.py` từ `export/weights.h`:
+Được sinh tự động bởi `model/scripts/gen_c_model.py` từ `ml/export/ecg_seminar/weights.h`:
 
 | Layer | `out_len` | `cout` | `cin` | `kw` | `k_len` | `pool` | `gap` | `pad_next` | `flags` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -169,13 +169,13 @@ typedef struct {
 
 ### 5.1. Yêu cầu dữ liệu
 
-`main.c` đọc 4 file nhị phân của nhịp mẫu `rec101_93600` (beat 0) tại `export/golden/`:
+`main.c` đọc 4 file nhị phân của nhịp mẫu `rec101_93600` (beat 0) trong thư mục golden (`argv[1]`, mặc định `ml/export/ecg_seminar/golden/`):
 - `rec101_93600_beat_z_q.bin` (`360` bytes, `int8_t`)
 - `rec101_93600_beat_rr_q.bin` (`4` bytes, `int8_t`)
 - `rec101_93600_beat_logits.bin` (`16` bytes, 4 × `int32_t`)
 - `rec101_93600_beat_pred.bin` (`1` byte, `uint8_t`)
 
-*(Thư mục `export/` không nằm sẵn trong git; xem [`origin.md`](../origin.md) về vị trí lưu gốc.)*
+*(Thư mục `ml/export/*/` không commit; lấy bằng `SEMINAR_ROOT=<repo seminar> bash scripts/fetch_seminar_export.sh`, nguồn gốc xem [`origin.md`](../origin.md).)*
 
 ### 5.2. Lệnh biên dịch & chạy
 

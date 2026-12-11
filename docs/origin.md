@@ -18,7 +18,12 @@ Lịch sử nhập vào vẫn giữ tên tác giả gốc (gồm commit của c�
 
 - `host/board_classifier.py`, `host/ecg_layer_host_pc.py` import `python.link.*` (package của nhóm, không mang sang).
   `host/ecg_host.py`, `host/ecg_layer_host.py` chạy độc lập.
-- `model/c_ref/src/main.c` đọc vector golden ở `export/golden/` và `model/scripts/gen_c_model.py` đọc
-  `export/weights.h` — cả hai do pipeline của nhóm sinh ra. Sẽ thay bằng `ml/export/` khi có model tự train.
+- `model/c_ref/src/main.c` đọc vector golden và `model/scripts/gen_c_model.py` đọc `weights.h` trong
+  `ml/export/ecg_seminar/` (mặc định; không commit). Đây là bộ W1 của nhóm môn học, sinh bằng `scripts/export_c.py`
+  của repo seminar (model `2026-10-15_581b4c74_final_A5_svdb_n25_lite_e3`, khớp bit trên board).
+  Lấy về bằng `SEMINAR_ROOT=<repo seminar> bash scripts/fetch_seminar_export.sh` (kiểm SHA-256 theo manifest).
+  Khi có model tự train: xuất cùng định dạng (`weights.h`, `golden/*.bin`, `golden/manifest.json`) vào
+  `ml/export/<tên>/`, rồi chạy `gen_c_model.py --export ml/export/<tên>` và `sim_ecg.exe ml/export/<tên>/golden`.
+- `host/ecg_host.py`, `host/ecg_layer_host*.py` vẫn tìm `export/` dưới `--root` (chưa đổi).
 - `model/ecg/generated/` là trọng số model của nhóm môn học, chỉ dùng làm tham chiếu ban đầu.
 - Một số README/script trong `rtl/accel/cnn1d/` còn nhắc đường dẫn `rtl/cnn1d/...` của repo cũ.

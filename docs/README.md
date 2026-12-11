@@ -2,6 +2,7 @@
 
 ## Tổng quan dự án
 - [`origin.md`](origin.md): nguồn gốc các thư mục nhập từ dự án cũ.
+- [`rules/README.md`](rules/README.md): sổ tay quy trình quản lý, triển khai dự án dài hạn và 8 bài học thực tế từ BioAISoC ([PDF](rules/BioAISoC_Quy_Trinh_va_Bai_Hoc_Du_An.pdf)).
 
 ## Tầng mô hình phần mềm (`docs/model/`)
 - [`model/README.md`](model/README.md): bản đồ tổng quan `model/`, luồng dữ liệu 2 nhánh, lệnh chạy nhanh và hướng dẫn mở rộng.
