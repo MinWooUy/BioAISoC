@@ -36,10 +36,11 @@ build/
 
 # Report
 report/
-docs/figures/
+docs/rules/
 
 # Du lieu va ket qua lon
 ml/data/
+ml/export/*/
 results/**/*.pt
 results/**/*.npz
 results/**/*.ckpt

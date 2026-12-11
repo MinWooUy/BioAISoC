@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 import numpy as np
 
-# Đọc model ECG từ export/weights.h (tái sử dụng ecg_layer_host.py)
+# Đọc model ECG từ <export>/weights.h (tái sử dụng ecg_layer_host.py)
 def parse_c_array(header: str, ctype: str, name: str) -> np.ndarray:
     m = re.search(rf"static\s+const\s+{ctype}\s+{name}\s*\[[^=]+\]\s*=\s*\{{(.*?)\}};", header, re.S)
     if m is None:
@@ -98,8 +98,19 @@ def emit_c_files(layers, out_dir: Path, model_tag: str):
     (out_dir / "model_graph.h").write_text("\n".join(g_lines), encoding="utf-8")
 
 if __name__ == "__main__":
+    import argparse
     ROOT = Path(__file__).resolve().parent.parent.parent
 
-    ecg_layers = load_ecg_from_header(ROOT / "export" / "weights.h")
+    # Thư mục export chứa weights.h (mặc định: bộ W1 của nhóm môn học, lấy bằng scripts/fetch_seminar_export.sh).
+    # Khi có model tự train: xuất cùng định dạng vào ml/export/<tên>/ rồi chạy với --export ml/export/<tên>.
+    ap = argparse.ArgumentParser(description="Sinh model/ecg/generated/ từ <export>/weights.h")
+    ap.add_argument("--export", type=Path, default=ROOT / "ml" / "export" / "ecg_seminar",
+                    help="thư mục export chứa weights.h (mặc định ml/export/ecg_seminar)")
+    args = ap.parse_args()
+    weights_h = args.export / "weights.h"
+    if not weights_h.is_file():
+        raise SystemExit(f"không thấy {weights_h} (chạy scripts/fetch_seminar_export.sh hoặc đặt --export)")
+
+    ecg_layers = load_ecg_from_header(weights_h)
     emit_c_files(ecg_layers, ROOT / "model" / "ecg" / "generated", "ecg")
-    print("Generated model/ecg/generated/model_weights.h and model_graph.h")
+    print(f"Generated model/ecg/generated/model_weights.h and model_graph.h from {weights_h}")

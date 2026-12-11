@@ -16,6 +16,17 @@ void run_layer_ref(
   uint8_t* out_pred
 );
 
+// Thư mục vector golden: argv[1], mặc định bộ W1 của nhóm môn học (scripts/fetch_seminar_export.sh)
+#define GOLDEN_DIR_DEFAULT "ml/export/ecg_seminar/golden"
+static const char* g_golden_dir = GOLDEN_DIR_DEFAULT;
+
+// Ghép <golden_dir>/<name> vào bộ đệm tĩnh (mỗi lần gọi ghi đè lần trước)
+static const char* gpath(const char* name){
+  static char buf[512];
+  snprintf(buf, sizeof(buf), "%s/%s", g_golden_dir, name);
+  return buf;
+}
+
 static void read_bin(const char* path, void* dst, size_t bytes){
   FILE* f = fopen(path, "rb");
   if(!f){
@@ -45,7 +56,13 @@ static int check_shift_contract(void){
   return bad;
 }
 
-int main(void){
+int main(int argc, char** argv){
+  if(argc > 2){
+    fprintf(stderr, "Dùng: %s [thư mục golden] (mặc định %s)\n", argv[0], GOLDEN_DIR_DEFAULT);
+    return 2;
+  }
+  if(argc == 2) g_golden_dir = argv[1];
+
   if(check_shift_contract()){
     printf("RESULT: FAIL (shift ngoai hop dong)\n");
     return 1;
@@ -57,11 +74,11 @@ int main(void){
   int32_t logits[4], gold_logits[4];
   uint8_t pred = 0, gold_pred = 0;
 
-  // Đọc beat 0 của rec101_93600 từ export/golden/
-  read_bin("export/golden/rec101_93600_beat_z_q.bin",    z_q, 360);
-  read_bin("export/golden/rec101_93600_beat_rr_q.bin",   rr_q, 4);
-  read_bin("export/golden/rec101_93600_beat_logits.bin", gold_logits, 4 * sizeof(int32_t));
-  read_bin("export/golden/rec101_93600_beat_pred.bin",   &gold_pred, 1);
+  // Đọc beat 0 của rec101_93600 từ thư mục golden
+  read_bin(gpath("rec101_93600_beat_z_q.bin"),    z_q, 360);
+  read_bin(gpath("rec101_93600_beat_rr_q.bin"),   rr_q, 4);
+  read_bin(gpath("rec101_93600_beat_logits.bin"), gold_logits, 4 * sizeof(int32_t));
+  read_bin(gpath("rec101_93600_beat_pred.bin"),   &gold_pred, 1);
 
   // Đệm 3 số 0 mỗi đầu cho conv0 (Kw = 7)
   memset(buf_a, 0, sizeof(buf_a));
@@ -82,8 +99,8 @@ int main(void){
       &pred
     );
 
-    //if(i == 3) DBG_CHECK_GAP(gap_buf, "export/golden/rec101_93600_beat_gap.bin", 64);
-    //if(i == 4) DBG_CHECK_I8("fc1", out_p, "export/golden/rec101_93600_beat_fc1.bin", 32);
+    //if(i == 3) DBG_CHECK_GAP(gap_buf, gpath("rec101_93600_beat_gap.bin"), 64);
+    //if(i == 4) DBG_CHECK_I8("fc1", out_p, gpath("rec101_93600_beat_fc1.bin"), 32);
 
     int8_t* tmp = in_p;
     in_p = out_p;

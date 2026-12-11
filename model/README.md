@@ -30,9 +30,12 @@ Tài liệu và hình: [`docs/model/perf_model.md`](../docs/model/perf_model.md)
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$PATH"   # thiếu dòng này g++ thoát mã 1 mà không in lỗi
 
-# Golden C (cần vector ở export/golden/, xem docs/origin.md)
+# Golden C: lấy W1 về ml/export/ecg_seminar/ (một lần, không commit), build, chạy -> RESULT: PASS
+# SEMINAR_ROOT=<repo seminar> bash scripts/fetch_seminar_export.sh
 g++ -O2 -DDBG -Imodel/c_ref/include -Imodel/common/include -Imodel/ecg/generated \
     model/c_ref/src/ops_ref.c model/c_ref/src/main.c -o build/sim_ecg.exe && ./build/sim_ecg.exe
+# ./build/sim_ecg.exe ml/export/<model khác>/golden          # bộ golden khác
+# python model/scripts/gen_c_model.py [--export ml/export/<tên>]   # sinh lại model/ecg/generated/ (chạy trước khi thêm MSYS2 vào PATH)
 
 # Mô hình thời gian mới
 bash scripts/run_timing.sh                                         # 7x7, so với số đo
@@ -70,6 +73,10 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 *   **`main_eval.cpp`:** in bằng `table_print` (`--format text|md|csv`); quét đủ 1×1..9×9 bằng hai vòng lặp; cột Fit lấy từ `all_fit` của từng cấu hình.
 *   **`run_timing.cpp`:** bỏ phần tính riêng, gọi `eval_layer`; dấu `!` lấy từ `fits_hw`.
 *   **`scripts/run_perf.sh`:** build thêm `common/` (`table_print.cpp`), `tile_planner.cpp`, `timing_model.cpp`.
+*   **Dữ liệu W1 (`export/` cũ) chuyển sang `ml/export/ecg_seminar/`, không commit** (gitignore `ml/export/*/`):
+    *   `scripts/fetch_seminar_export.sh` chép `weights.h` + `golden/manifest.json` + 17 file `rec101_93600_beat_*.bin` (~3,9 MB; `--all` lấy đủ 46 MB) từ repo seminar (`SEMINAR_ROOT`), kiểm SHA-256 theo manifest.
+    *   `gen_c_model.py --export <thư mục>` (mặc định `ml/export/ecg_seminar`); `sim_ecg.exe [thư mục golden]` (mặc định `ml/export/ecg_seminar/golden`). Model tự train sau này chỉ cần xuất cùng định dạng vào `ml/export/<tên>/`.
+    *   Kiểm: `c_ref` in `RESULT: PASS` (logits `[3495, 296, -4674, -4022]`, pred 0, khớp golden); header sinh lại trùng bản trong git; đường dẫn sai thoát mã 1, thừa tham số thoát mã 2. Đóng tiêu chí M0 "`c_ref` in PASS".
 *   **Tài liệu:** `docs/model/` (`README.md`, `perf_model.md`, `hw_contract.md`, `table_print.md`); 4 hình PNG trong `docs/model/figures/` (luồng dữ liệu, 8 pha một ô, chia ô, quy trình kiểm chứng).
 
 ### [Verified] Kết quả kiểm chứng
