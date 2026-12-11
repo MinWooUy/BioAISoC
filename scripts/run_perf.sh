@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 
-# Mục đích: Chạy DSE theo mô hình thời gian với mảng SA.
-# Input: model/c_ref/include, model/perf/include, model/ecg/generated, model/perf/src/*.cpp
-# Output: eval_perf.exe
-# Mã thoát: 0: ổn, 1: lỗi, 2: sai tham số
+# Mục đích: build và chạy đánh giá PPA + quét DSE (model/perf/src/main_eval.cpp):
+#           bảng chi tiết từng layer ở mảng 4x8 và bảng sweep 1x1..9x9 (có cột Fit).
+# Dùng:   bash scripts/run_perf.sh [--format text|md|csv]
+#   bash scripts/run_perf.sh                                 # in ra màn hình (text)
+#   bash scripts/run_perf.sh --format md  > build/perf_sweep.md
+#   bash scripts/run_perf.sh --format csv > build/perf_sweep.csv   # CSV chỉ có bảng sweep
+# Build:  include model/{c_ref/include, perf/include, ecg/generated, common/include};
+#         nguồn common/src/table_print.cpp, perf/src/{tile_planner, timing_model, analytical_model, main_eval}.cpp
+# Output: build/eval_perf.exe (đổi bằng biến OUT=..., compiler bằng CXX=...)
+# Mã thoát: 0 ổn, 1 lỗi build/chạy, 2 sai tham số
 
 #-e: dừng ngay
 #-u: dùng biến chưa khai báo là báo lỗi
@@ -22,14 +28,18 @@ OUT="${OUT:-$ROOT/build/eval_perf.exe}"
 # Đưa MSYS2 vào PATH để không bị lỗi thiếu DLL khi chạy trên Windows
 export PATH="/c/msys64/ucrt64/bin:$PATH"
 
-# 4. Biên dịch
+# Biên dịch
 "$CXX" -Wall -Wextra -static \
   -I"$ROOT/model/c_ref/include" \
   -I"$ROOT/model/perf/include" \
   -I"$ROOT/model/ecg/generated" \
+  -I"$ROOT/model/common/include" \
+  "$ROOT/model/common/src/table_print.cpp" \
+  "$ROOT/model/perf/src/tile_planner.cpp" \
+  "$ROOT/model/perf/src/timing_model.cpp" \
   "$ROOT/model/perf/src/analytical_model.cpp" \
   "$ROOT/model/perf/src/main_eval.cpp" \
   -o "$OUT"
 
-# 5. Chạy
+# Chạy
 "$OUT" "$@"
