@@ -31,6 +31,8 @@ module tb_conv1d_layer_controller;
 	reg [CFG_W-1:0] i_out_channels;
 	reg [CFG_W-1:0] i_k_len;
 	reg [ADDR_W-1:0] i_window_step;
+	// So hang moi tile (0 = ARRAY_ROWS); layer co pool dung so chan
+	reg [ROW_W-1:0] i_rows_per_tile = {ROW_W{1'b0}};
 	
 	reg [ADDR_W-1:0] i_ifmap_base_addr;
 	reg [ADDR_W-1:0] i_wgt_base_addr;
@@ -98,6 +100,7 @@ module tb_conv1d_layer_controller;
 		.i_out_channels(i_out_channels),
 		.i_k_len(i_k_len),
 		.i_window_step(i_window_step),
+		.i_rows_per_tile(i_rows_per_tile),
 		
 		.i_ifmap_base_addr(i_ifmap_base_addr),
 		.i_wgt_base_addr(i_wgt_base_addr),
@@ -147,6 +150,7 @@ module tb_conv1d_layer_controller;
 		i_out_channels = {CFG_W{1'b0}};
 		i_k_len = {CFG_W{1'b0}};
 		i_window_step = {ADDR_W{1'b0}};
+		i_rows_per_tile = {ROW_W{1'b0}};
 		
 		i_ifmap_base_addr = {ADDR_W{1'b0}};
 		i_wgt_base_addr = {ADDR_W{1'b0}};
@@ -488,6 +492,47 @@ module tb_conv1d_layer_controller;
 	
 	
 	// =====================================================
+	// TEST 4: rows_per_tile = 2 (layer co MaxPool2)
+	//
+	// Lout = 5, Cout = 4, K = 3, step = 1, mang 3x3
+	// tile 2 hang (cap pool nam tron trong tile), tile cuoi 1 hang
+	// =====================================================
+	task test_pool_rows_layer;
+	begin
+		$display("");
+		$display("================================================");
+		$display(" TC4 : ROWS_PER_TILE=2 LOUT=5 COUT=4");
+		$display("================================================");
+		
+		reset_dut();
+		tile_count = 0;
+		i_rows_per_tile = 2;
+		
+		start_layer(5, 4, 3, 1, 0, 0);
+		
+		wait_tile_start(); check_tile(0, 0, 0, 2, 3, 0, 0, 3, 1); send_tile_done();
+		wait_tile_start(); check_tile(1, 0, 3, 2, 1, 0, 9, 3, 1); send_tile_done();
+		wait_tile_start(); check_tile(2, 2, 0, 2, 3, 2, 0, 3, 1); send_tile_done();
+		wait_tile_start(); check_tile(3, 2, 3, 2, 1, 2, 9, 3, 1); send_tile_done();
+		wait_tile_start(); check_tile(4, 4, 0, 1, 3, 4, 0, 3, 1); send_tile_done();
+		wait_tile_start(); check_tile(5, 4, 3, 1, 1, 4, 9, 3, 1); send_tile_done();
+		
+		wait_layer_done();
+		
+		if(tile_count != 6) begin
+			$display("[FAIL] tile_count = %0d, expected = 6", tile_count);
+			errors = errors + 1;
+		end else begin
+			$display("[PASS] tile_count = 6");
+		end
+		
+		i_rows_per_tile = {ROW_W{1'b0}};
+		repeat(3) @(posedge i_clk);
+	end
+	endtask
+	
+	
+	// =====================================================
 	// DEBUG MONITOR
 	// =====================================================
 	always @(posedge i_clk) begin
@@ -532,6 +577,7 @@ module tb_conv1d_layer_controller;
 		test_partial_layer();
 		test_exact_layer();
 		test_corner_layer();
+		test_pool_rows_layer();
 		
 		$display("");
 		$display("================================================");

@@ -1,0 +1,20 @@
+"""Sinh golden vector cho tb_post_process: moi dong 'acc shift relu expected'.
+Dung chung cho sim/run_tb.sh (ModelSim) va sim/run_post_tests.sh (iverilog).
+    python sim/gen_post_vectors.py <out_file>
+Ngu nghia requant theo model/c_ref/include/hw_contract.h: shift <= 0 giu nguyen acc,
+shift > 0 dich phai lam tron half-up, sau do kep [-127|0, 127].
+"""
+import random
+import sys
+
+rng = random.Random(16)
+cases = [(a, s, r) for a in [-(2**31), -1000, -5, -3, -1, 0, 1, 3, 5, 126, 127, 128, 1000, 2**31 - 1]
+         for s in [-128, -8, -1, 0, 1, 3, 31, 32, 33, 34, 127] for r in [0, 1]]
+cases += [(rng.randrange(-2**31, 2**31), rng.randrange(-128, 128), rng.randrange(2)) for _ in range(1000)]
+with open(sys.argv[1], 'w') as f:
+    for a, s, r in cases:
+        v = a
+        v = (v + (1 << (s - 1))) >> s if s > 0 else v  # s <= 0: giu nguyen acc (hw_contract.h)
+        v = max(0 if r else -127, min(127, v))
+        f.write(f'{a} {s} {r} {v}\n')
+print(f'Generated {len(cases)} integer golden cases')

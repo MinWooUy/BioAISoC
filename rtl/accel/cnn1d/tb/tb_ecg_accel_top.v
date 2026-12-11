@@ -1,200 +1,291 @@
 `timescale 1ns/1ps
-// System-level test: UART frames in, RESULT frame out, with POST_ENABLE=1.
-// Sends the same command sequence as host/ecg_host.py for one 7x7 tile
-// (K=7, rows=7, cols=7, preload bias, CONFIG_POST) and checks the RESULT
-// payload (raw INT32 then post INT8) against a reference computed here.
-module tb_ecg_accel_top #(parameter ARRAY_ROWS=7, ARRAY_COLS=7);
-    localparam CLK_FREQ = 50000000;
-    localparam BAUD     = 5000000;           // 10 clocks per bit keeps the test short
-    localparam BIT_NS   = 1000000000/BAUD;
-    localparam K_LEN    = 7;
-    localparam N        = ARRAY_ROWS*ARRAY_COLS;
-    localparam RAW_B    = N*4;
-    localparam POST_B   = N;
-    localparam SHIFT    = 1;
+// System test giao thuc LAYER (layer_cmd_controller): UART that -> giai lenh -> SRAM ping-pong
+// -> conv1d_layer_top -> READ_FMAP qua UART. So tung byte voi mo hinh tham chieu trong tb
+// (hop dong hw_contract.h: rsr half-up, shift <= 0 giu nguyen, ReLU luon bat, kep [0,127]).
+//   Ca A: conv nhieu tile (out_len 10, cout 9: 4 x 3 tile o 3x3, 2 x 2 o 7x7; co tile khong day), khong pool.
+//   Ca B: cung kich thuoc + MaxPool2 + pad_next = 1 (kiem hang pad = 0).
+//   Ca C: FC out_int32 + argmax, dung w_base / b_base (CONFIG 16 byte).
+// Mang cua board: sim/run_tb.sh --param ARRAY_ROWS=7 --param ARRAY_COLS=7 tb_ecg_accel_top
+// Mac dinh 3x3 cho regression (ModelSim Starter: 7x7 mat khoang 18 phut).
+module tb_ecg_accel_top #(parameter ARRAY_ROWS = 3, ARRAY_COLS = 3);
+    localparam DIV = 8;                  // CLK_FREQ / BAUD_RATE (toi thieu 8; ModelSim Starter cham)
+    localparam MAXP = 128;               // MAX_PAYLOAD
+    localparam COUT_MAX = 16;
 
-    reg clk = 0, reset = 1, uart_rx = 1;
+    reg clk = 1'b0, reset = 1'b1, uart_rx = 1'b1;
     wire uart_tx;
-    always #10 clk = ~clk;
+    always #5 clk = ~clk;
 
-    ecg_accel_top #(.CLK_FREQ(CLK_FREQ), .BAUD_RATE(BAUD), .POST_ENABLE(1),
-                    .ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS),
-                    .FEEDER_DEPTH(1024)) dut(
-        .clk(clk), .reset(reset), .uart_rx(uart_rx), .uart_tx(uart_tx));
+    ecg_accel_top #(
+        .CLK_FREQ(1600000), .BAUD_RATE(200000), .MAX_PAYLOAD(MAXP), .RX_TIMEOUT_CLKS(400),
+        .ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS),
+        .IFMAP_MEM_DEPTH(1024), .WGT_MEM_DEPTH(1024), .FEEDER_DEPTH(64), .COUT_MAX(COUT_MAX)
+    ) dut (.clk(clk), .reset(reset), .uart_rx(uart_rx), .uart_tx(uart_tx));
 
+    // ---------------- khung UART (giong host/ecg_layer_host.py) ----------------
+    reg [7:0] req [0:255];
+    reg [7:0] rsp [0:255];
+    reg [7:0] seqno = 8'd0, rsp_cmd, rsp_seq;
+    reg [15:0] rsp_len;
     integer errors = 0;
 
-    // ---- host side -------------------------------------------------------
     function [15:0] crc_step;
-        input [15:0] crc; input [7:0] data;
+        input [15:0] crc_in; input [7:0] d;
         integer b; reg [15:0] c;
         begin
-            c = crc ^ {data, 8'h00};
-            for (b = 0; b < 8; b = b + 1)
-                c = c[15] ? ((c << 1) ^ 16'h1021) : (c << 1);
+            c = crc_in ^ {d, 8'h00};
+            for (b = 0; b < 8; b = b + 1) c = c[15] ? ((c << 1) ^ 16'h1021) : (c << 1);
             crc_step = c;
         end
     endfunction
 
     task send_byte; input [7:0] d; integer i;
         begin
-            uart_rx = 0; #(BIT_NS);
-            for (i = 0; i < 8; i = i + 1) begin uart_rx = d[i]; #(BIT_NS); end
-            uart_rx = 1; #(BIT_NS);
+            @(negedge clk); uart_rx = 1'b0; repeat (DIV) @(negedge clk);
+            for (i = 0; i < 8; i = i + 1) begin uart_rx = d[i]; repeat (DIV) @(negedge clk); end
+            uart_rx = 1'b1; repeat (DIV) @(negedge clk);
         end
     endtask
 
-    reg [7:0] tx_buf [0:299];
-    reg [7:0] seq = 0;
-    task send_frame; input [7:0] cmd; input integer len;
-        integer i; reg [15:0] crc;
+    task get_byte; output [7:0] d; integer i;
         begin
-            crc = 16'hFFFF;
-            crc = crc_step(crc, cmd); crc = crc_step(crc, seq);
-            crc = crc_step(crc, len[7:0]); crc = crc_step(crc, len[15:8]);
-            for (i = 0; i < len; i = i + 1) crc = crc_step(crc, tx_buf[i]);
-            send_byte(8'hA5); send_byte(8'h5A);
-            send_byte(cmd); send_byte(seq); send_byte(len[7:0]); send_byte(len[15:8]);
-            for (i = 0; i < len; i = i + 1) send_byte(tx_buf[i]);
-            send_byte(crc[7:0]); send_byte(crc[15:8]);   // CRC is little endian on the wire
+            @(negedge uart_tx); repeat (DIV/2) @(posedge clk);
+            if (uart_tx !== 1'b0) $fatal(1, "bad UART start bit");
+            for (i = 0; i < 8; i = i + 1) begin repeat (DIV) @(posedge clk); d[i] = uart_tx; end
+            repeat (DIV) @(posedge clk);
+            if (uart_tx !== 1'b1) $fatal(1, "bad UART stop bit");
         end
     endtask
 
-    // ---- UART monitor ------------------------------------------------------
-    reg [7:0] rx_buf [0:1023];
-    integer rx_n = 0;
-    reg [7:0] mon;
-    integer mi;
-    initial begin
-        forever begin
-            @(negedge uart_tx);
-            #(BIT_NS/2);
-            #(BIT_NS);
-            for (mi = 0; mi < 8; mi = mi + 1) begin mon[mi] = uart_tx; #(BIT_NS); end
-            rx_buf[rx_n] = mon; rx_n = rx_n + 1;
-        end
-    end
-
-    // Wait for one whole response frame; returns its command in rsp_cmd.
-    reg [7:0] rsp_cmd;
-    integer rsp_len;
-    task get_response; input integer timeout_us; integer waited, base;
+    task send_frame; input [7:0] cmd; input integer n; integer i; reg [15:0] c;
         begin
-            base = rx_n; waited = 0;
-            while (!(rx_n - base >= 6 && rx_n - base >= 8 + {rx_buf[base+5], rx_buf[base+4]})
-                   && waited < timeout_us) begin #1000; waited = waited + 1; end
-            if (rx_n - base < 6 || rx_n - base < 8 + {rx_buf[base+5], rx_buf[base+4]}) begin
-                $display("[FAIL] t=%0t TIMEOUT: no complete response (got %0d bytes)", $time, rx_n - base);
-                errors = errors + 1; rsp_cmd = 0; rsp_len = 0;
-            end else begin
-                rsp_cmd = rx_buf[base+2];
-                rsp_len = {rx_buf[base+5], rx_buf[base+4]};
-                if (rx_buf[base+3] !== seq) begin
-                    $display("[FAIL] t=%0t sequence mismatch got %0d want %0d", $time, rx_buf[base+3], seq);
-                    errors = errors + 1;
-                end
-                // move the payload to the front so callers can read rx_buf[6+i]
+            c = crc_step(16'hffff, cmd); c = crc_step(c, seqno);
+            c = crc_step(c, n[7:0]); c = crc_step(c, n[15:8]);
+            for (i = 0; i < n; i = i + 1) c = crc_step(c, req[i]);
+            send_byte(8'ha5); send_byte(8'h5a); send_byte(cmd); send_byte(seqno);
+            send_byte(n[7:0]); send_byte(n[15:8]);
+            for (i = 0; i < n; i = i + 1) send_byte(req[i]);
+            send_byte(c[7:0]); send_byte(c[15:8]);
+        end
+    endtask
+
+    task get_frame; integer i; reg [7:0] b, l0, l1, c0, c1; reg [15:0] c;
+        begin
+            get_byte(b); if (b !== 8'ha5) $fatal(1, "response SOF0=%02h", b);
+            get_byte(b); if (b !== 8'h5a) $fatal(1, "response SOF1=%02h", b);
+            get_byte(rsp_cmd); get_byte(rsp_seq); get_byte(l0); get_byte(l1);
+            rsp_len = {l1, l0};
+            if (rsp_len > MAXP) $fatal(1, "response too long: %0d", rsp_len);
+            c = crc_step(16'hffff, rsp_cmd); c = crc_step(c, rsp_seq); c = crc_step(c, l0); c = crc_step(c, l1);
+            for (i = 0; i < rsp_len; i = i + 1) begin get_byte(rsp[i]); c = crc_step(c, rsp[i]); end
+            get_byte(c0); get_byte(c1);
+            if ({c1, c0} !== c) $fatal(1, "response CRC got=%04h expected=%04h", {c1, c0}, c);
+        end
+    endtask
+
+    // Gui lenh, cho dung loai phan hoi (0x80 ACK / 0x82 RESULT) va dung seq
+    task exchange; input [7:0] cmd; input integer n; input [7:0] want;
+        begin
+            fork send_frame(cmd, n); get_frame; join
+            if (rsp_cmd !== want || rsp_seq !== seqno)
+                $fatal(1, "CMD %02h: response %02h seq %02h, expected %02h seq %02h (payload %02h %02h)",
+                       cmd, rsp_cmd, rsp_seq, want, seqno, rsp[0], rsp[1]);
+            seqno = seqno + 1'b1;
+        end
+    endtask
+
+    // ---------------- du lieu va mo hinh tham chieu ----------------
+    integer seed = 32'h5eed0001;
+    reg signed [7:0]  xm [0:1023];      // input lop (channel-last, da dong goi theo window_step)
+    reg signed [7:0]  wm [0:1023];      // weight [cout][k_len] (tinh tu dia chi w_base)
+    reg signed [31:0] bm [0:COUT_MAX-1];
+    reg signed [7:0]  sm [0:COUT_MAX-1];
+    reg [7:0] fm [0:1023];              // fmap doc ve tu board
+
+    function integer rsr;               // hw_rshift_round (hw_contract.h)
+        input integer acc; input integer s;
+        reg signed [63:0] a;
+        begin
+            a = acc;
+            if (s <= 0) rsr = acc;
+            else if (s >= 32) rsr = 0;
+            else rsr = (a + (64'sd1 <<< (s - 1))) >>> s;
+        end
+    endfunction
+
+    function integer acc_of; input integer t, c, step, klen, wbase;
+        integer k; begin
+            acc_of = bm[c];
+            for (k = 0; k < klen; k = k + 1) acc_of = acc_of + xm[t*step + k] * wm[wbase + c*klen + k];
+        end
+    endfunction
+
+    function integer q_of; input integer t, c, step, klen;
+        integer v; begin
+            v = rsr(acc_of(t, c, step, klen, 0), sm[c]);
+            q_of = (v < 0) ? 0 : (v > 127) ? 127 : v;
+        end
+    endfunction
+
+    task fill_random; input integer nx, nw, nc, wbase;
+        integer i; begin
+            for (i = 0; i < nx; i = i + 1) xm[i] = $random(seed) % 31;
+            for (i = 0; i < nw; i = i + 1) wm[wbase + i] = $random(seed) % 31;
+            for (i = 0; i < nc; i = i + 1) begin
+                bm[i] = $random(seed) % 400;
+                sm[i] = (i == 0) ? 0 : 3 + (i % 7);     // co kenh shift 0 (bao hoa) .. 9
             end
-            seq = seq + 1;
         end
     endtask
 
-    task expect_ack; input [7:0] cmd; input [8*16-1:0] name;
+    // ---------------- nap tensor qua UART ----------------
+    task write_tensor; input [7:0] cmd; input integer base, n; input integer src_x;
+        integer off, len, i; begin
+            off = 0;
+            while (off < n) begin
+                len = (n - off > 64) ? 64 : n - off;
+                req[0] = (base + off) & 255; req[1] = (base + off) >> 8;
+                for (i = 0; i < len; i = i + 1) req[2+i] = src_x ? xm[off+i] : wm[base+off+i];
+                exchange(cmd, len + 2, 8'h80);
+                off = off + len;
+            end
+        end
+    endtask
+
+    task write_bias_shift; input integer bbase, nc;
+        integer i; begin
+            req[0] = bbase & 255; req[1] = bbase >> 8;
+            for (i = 0; i < nc; i = i + 1) begin
+                req[2+4*i] = bm[i][7:0];   req[3+4*i] = bm[i][15:8];
+                req[4+4*i] = bm[i][23:16]; req[5+4*i] = bm[i][31:24];
+            end
+            exchange(8'h0a, 2 + 4*nc, 8'h80);
+            req[0] = 0; req[1] = 0;                       // shift theo kenh cua layer (0..cout-1)
+            for (i = 0; i < nc; i = i + 1) req[2+i] = sm[i];
+            exchange(8'h0b, 2 + nc, 8'h80);
+        end
+    endtask
+
+    task configure; input integer out_len, cout, klen, step, pool, pad, flags, wbase, bbase, nbytes;
         begin
-            get_response(200);
-            if (rsp_cmd !== 8'h80) begin
-                $display("[FAIL] t=%0t %0s: response 0x%02x (want ACK)", $time, name, rsp_cmd);
-                errors = errors + 1;
-            end else $display("[PASS] %0s ACK", name);
+            req[0] = out_len; req[1] = out_len >> 8; req[2] = cout; req[3] = cout >> 8;
+            req[4] = klen; req[5] = klen >> 8; req[6] = step; req[7] = step >> 8;
+            req[8] = pool; req[9] = 0; req[10] = pad; req[11] = flags;
+            req[12] = wbase; req[13] = wbase >> 8; req[14] = bbase; req[15] = bbase >> 8;
+            exchange(8'h0d, nbytes, 8'h80);
         end
     endtask
 
-    // ---- reference ---------------------------------------------------------
-    function integer sample_value; input integer a;
-        begin sample_value = ((a * 5 + 3) % 17) - 8; end
-    endfunction
-    function integer weight_value; input integer c; input integer t;
-        begin weight_value = ((c * 3 + t * 7 + 1) % 13) - 6; end
-    endfunction
-    function integer bias_value; input integer c;
-        begin bias_value = 10 * c - 25; end
-    endfunction
+    task run_layer; integer cyc;
+        begin
+            req[0] = 3; exchange(8'h0c, 1, 8'h80);        // swap x + w: tensor vua nap thanh bank doc
+            exchange(8'h0e, 0, 8'h82);
+            cyc = {rsp[4], rsp[3], rsp[2], rsp[1]};
+            if (rsp_len !== 5 || rsp[0] !== 0) $fatal(1, "RUN status=%02h len=%0d", rsp[0], rsp_len);
+            $display("[INFO] RUN xong sau %0d chu ky", cyc);
+        end
+    endtask
 
-    integer i, r, c, t, acc, got, want_raw, want_post, base;
-    reg [7:0] b8;
-    reg signed [31:0] raw32;
-    reg signed [7:0] p8;
+    task read_fmap; input integer n;
+        integer off, len, i; begin
+            off = 0;
+            while (off < n) begin
+                len = (n - off > 100) ? 100 : n - off;
+                req[0] = off & 255; req[1] = off >> 8; req[2] = len;
+                exchange(8'h10, 3, 8'h82);
+                if (rsp_len !== len) $fatal(1, "READ_FMAP len=%0d expected %0d", rsp_len, len);
+                for (i = 0; i < len; i = i + 1) fm[off+i] = rsp[i];
+                off = off + len;
+            end
+        end
+    endtask
 
+    task check_byte; input integer addr, want; input [8*8-1:0] tag;
+        begin
+            if ($signed(fm[addr]) !== want) begin
+                errors = errors + 1;
+                if (errors < 20) $display("[FAIL] %0s fmap[%0d] got=%0d want=%0d", tag, addr, $signed(fm[addr]), want);
+            end
+        end
+    endtask
+
+    // ---------------- cac ca kiem ----------------
+    localparam CIN = 2, KW = 3, KL = CIN*KW, STEP = CIN, T = 10, CO = 9;
+    localparam NX = (T - 1)*STEP + KL;
+
+    integer t, c, v0, v1, e0, n0, n127;
+    integer best, bestv, raw;
+    localparam NC = 5, KLC = 12, WB = 200, BB = 20;
     initial begin
-        #100; reset = 0; #1000;
+        repeat (6) @(negedge clk); reset = 1'b0; repeat (6) @(negedge clk);
 
-        // WRITE_IFMAP: address 0, ROWS+K-1 samples
-        tx_buf[0] = 0; tx_buf[1] = 0;
-        for (i = 0; i < ARRAY_ROWS + K_LEN - 1; i = i + 1) tx_buf[2+i] = sample_value(i);
-        send_frame(8'h01, 2 + ARRAY_ROWS + K_LEN - 1); expect_ack(8'h01, "WRITE_IFMAP");
+        // Ca A: conv nhieu tile, khong pool, khong pad
+        fill_random(NX, CO*KL, CO, 0);
+        write_tensor(8'h08, 0, NX, 1);
+        write_tensor(8'h09, 0, CO*KL, 0);
+        write_bias_shift(0, CO);
+        configure(T, CO, KL, STEP, 0, 0, 0, 0, 0, 11);
+        run_layer;
+        read_fmap(T*CO);
+        e0 = errors; n0 = 0; n127 = 0;
+        for (t = 0; t < T; t = t + 1)
+            for (c = 0; c < CO; c = c + 1) begin
+                v0 = q_of(t, c, STEP, KL);
+                if (v0 == 0) n0 = n0 + 1;
+                if (v0 == 127) n127 = n127 + 1;
+                check_byte(t*CO + c, v0, "A");
+            end
+        if (n0 + n127 == T*CO) $fatal(1, "du lieu ca A tam thuong: chi co 0 / 127");
+        if (errors == e0) $display("[PASS] ca A: conv %0dx%0d, %0d byte khop tham chieu (%0d byte = 0, %0d = 127, con lai giua)",
+                                   ARRAY_ROWS, ARRAY_COLS, T*CO, n0, n127);
 
-        // WRITE_WEIGHT: column c at address c*K
-        tx_buf[0] = 0; tx_buf[1] = 0;
-        for (c = 0; c < ARRAY_COLS; c = c + 1)
-            for (t = 0; t < K_LEN; t = t + 1) tx_buf[2 + c*K_LEN + t] = weight_value(c, t);
-        send_frame(8'h02, 2 + ARRAY_COLS*K_LEN); expect_ack(8'h02, "WRITE_WEIGHT");
-
-        // WRITE_BIAS: INT32 little endian, one per column
-        tx_buf[0] = 0; tx_buf[1] = 0;
-        for (c = 0; c < ARRAY_COLS; c = c + 1) begin
-            tx_buf[2+4*c]   = bias_value(c);
-            tx_buf[3+4*c]   = bias_value(c) >>> 8;
-            tx_buf[4+4*c]   = bias_value(c) >>> 16;
-            tx_buf[5+4*c]   = bias_value(c) >>> 24;
+        // Ca B: MaxPool2 + pad_next = 1 (output T/2 + 2 hang, hang dau va cuoi = 0)
+        fill_random(NX, CO*KL, CO, 0);
+        write_tensor(8'h08, 0, NX, 1);
+        write_tensor(8'h09, 0, CO*KL, 0);
+        write_bias_shift(0, CO);
+        configure(T, CO, KL, STEP, 1, 1, 0, 0, 0, 11);
+        run_layer;
+        read_fmap((T/2 + 2)*CO);
+        e0 = errors;
+        for (c = 0; c < CO; c = c + 1) begin
+            check_byte(c, 0, "B pad");
+            check_byte((T/2 + 1)*CO + c, 0, "B pad");
         end
-        send_frame(8'h06, 2 + 4*ARRAY_COLS); expect_ack(8'h06, "WRITE_BIAS");
+        for (t = 0; t < T/2; t = t + 1)
+            for (c = 0; c < CO; c = c + 1) begin
+                v0 = q_of(2*t, c, STEP, KL); v1 = q_of(2*t + 1, c, STEP, KL);
+                check_byte((t + 1)*CO + c, (v0 > v1) ? v0 : v1, "B");
+            end
+        if (errors == e0) $display("[PASS] ca B: conv + MaxPool2 + pad_next=1 khop tham chieu");
 
-        // CONFIG_POST: one shift per column then ReLU
-        for (c = 0; c < ARRAY_COLS; c = c + 1) tx_buf[c] = SHIFT;
-        tx_buf[ARRAY_COLS] = 1;
-        send_frame(8'h07, ARRAY_COLS + 1); expect_ack(8'h07, "CONFIG_POST");
-
-        // CONFIG_TILE: k, step, rows, cols, x_base, w_base, preload
-        tx_buf[0] = K_LEN; tx_buf[1] = 0; tx_buf[2] = 1; tx_buf[3] = 0;
-        tx_buf[4] = ARRAY_ROWS; tx_buf[5] = ARRAY_COLS;
-        tx_buf[6] = 0; tx_buf[7] = 0; tx_buf[8] = 0; tx_buf[9] = 0; tx_buf[10] = 1;
-        send_frame(8'h03, 11); expect_ack(8'h03, "CONFIG_TILE");
-
-        // RUN_TILE
-        send_frame(8'h04, 0);
-        base = rx_n;
-        get_response(1500);
-        if (rsp_cmd !== 8'h82) begin
-            $display("[FAIL] RUN_TILE: response 0x%02x (want RESULT 0x82)", rsp_cmd);
-            errors = errors + 1;
-        end else if (rsp_len !== RAW_B + POST_B) begin
-            $display("[FAIL] RUN_TILE: payload %0d bytes (want %0d)", rsp_len, RAW_B + POST_B);
-            errors = errors + 1;
-        end else begin
-            for (r = 0; r < ARRAY_ROWS; r = r + 1)
-                for (c = 0; c < ARRAY_COLS; c = c + 1) begin
-                    acc = bias_value(c);
-                    for (t = 0; t < K_LEN; t = t + 1)
-                        acc = acc + sample_value(r + t) * weight_value(c, t);
-                    raw32 = {rx_buf[base+6+(r*ARRAY_COLS+c)*4+3], rx_buf[base+6+(r*ARRAY_COLS+c)*4+2],
-                             rx_buf[base+6+(r*ARRAY_COLS+c)*4+1], rx_buf[base+6+(r*ARRAY_COLS+c)*4]};
-                    p8 = rx_buf[base+6+RAW_B+r*ARRAY_COLS+c];
-                    want_post = (acc + 1) >>> 1;
-                    if (want_post < 0) want_post = 0;
-                    if (want_post > 127) want_post = 127;
-                    if (raw32 !== acc || p8 !== want_post) begin
-                        $display("[FAIL] C[%0d][%0d] raw=%0d want=%0d post=%0d want=%0d",
-                                 r, c, raw32, acc, p8, want_post);
-                        errors = errors + 1;
-                    end
-                end
-            if (errors == 0) $display("[PASS] RUN_TILE RESULT raw + post match (%0dx%0d)", ARRAY_ROWS, ARRAY_COLS);
+        // Ca C: FC out_int32 + argmax, trong so o w_base = WB, bias o b_base = BB
+        fill_random(KLC, NC*KLC, NC, WB);
+        write_tensor(8'h08, 0, KLC, 1);
+        write_tensor(8'h09, WB, NC*KLC, 0);
+        write_bias_shift(BB, NC);
+        configure(1, NC, KLC, KLC, 0, 0, 3, WB, BB, 16);
+        run_layer;
+        read_fmap(4*NC + 1);
+        e0 = errors; best = 0; bestv = 0;
+        for (c = 0; c < NC; c = c + 1) begin
+            raw = acc_of(0, c, KLC, KLC, WB);
+            if ($signed({fm[4*c+3], fm[4*c+2], fm[4*c+1], fm[4*c]}) !== raw) begin
+                errors = errors + 1;
+                $display("[FAIL] C int32[%0d] got=%0d want=%0d", c,
+                         $signed({fm[4*c+3], fm[4*c+2], fm[4*c+1], fm[4*c]}), raw);
+            end
+            if (c == 0 || raw > bestv) begin best = c; bestv = raw; end
         end
+        if (fm[4*NC] !== best) begin
+            errors = errors + 1; $display("[FAIL] C argmax got=%0d want=%0d", fm[4*NC], best);
+        end
+        if (errors == e0) $display("[PASS] ca C: FC int32 + argmax (w_base/b_base) khop tham chieu");
 
-        if (errors == 0) $display("RESULT : ALL TESTS PASSED");
-        else $display("RESULT : FAILED (%0d errors)", errors);
+        if (errors == 0) $display("[PASS] tb_ecg_accel_top %0dx%0d: UART -> layer -> READ_FMAP", ARRAY_ROWS, ARRAY_COLS);
+        else $display("[FAIL] tb_ecg_accel_top: %0d loi", errors);
         $finish;
     end
 
-    initial begin #50000000; $display("TIMEOUT"); $finish; end
+    initial begin #400000000; $fatal(1, "TIMEOUT tb_ecg_accel_top"); end
 endmodule
