@@ -6,7 +6,7 @@
 //   --bpc W                byte loader đọc mỗi chu kỳ (= --set load_bpc=W)
 //   --overlap              nạp chồng tính (= --set overlap=1)
 //   --set KEY=VAL          đổi một hệ số của TimingProfile (xem --keys)
-//   --detail               in thêm bảng 8 pha của từng nhóm ô
+//   --detail               in thêm bảng 9 pha của từng nhóm ô
 //   --sweep                chỉ in một dòng tổng cho mỗi mảng (để so nhiều mảng)
 //   --csv FILE             ghi thêm bảng layer ra file CSV (số thô), song song với output màn hình
 //   --format text|md|csv   dạng output: text (mặc định), md (dán vào log/report), csv (pipe sang công cụ khác)
@@ -36,7 +36,10 @@ static const struct {
 	{"write_c",     &TimingProfile::write_c,     "write = n_out + write_c"},
 	{"handshake",   &TimingProfile::handshake,   "commit + phat o ke"},
 	{"layer_close", &TimingProfile::layer_close, "dong layer (conv)"},
-	{"fc_oh",       &TimingProfile::fc_oh,       "phu troi o FC (tam, fit tu board)"},
+	{"xs_per_col",  &TimingProfile::xs_per_col,  "FC: xs = xs_per_col * cu + xs_c"},
+	{"xs_c",        &TimingProfile::xs_c,        "FC: hang so cua pha xs"},
+	{"fc_close",    &TimingProfile::fc_close,    "ngoai cac o cua layer FC"},
+	{"gpack_rows",  &TimingProfile::gpack_rows,  "FC, F_GAP_IN: + gpack_rows*k_len"},
 };
 static const int N_KEYS = (int)(sizeof(KEYS) / sizeof(KEYS[0]));
 
@@ -75,7 +78,7 @@ static void print_keys(const TimingProfile* p, TblFormat fmt){
 }
 
 // 0 = chưa đo. Nguồn: board 7x7/6x8/3x3, tb_tile_timing LAST_LAYER=3 (4x4, 8x4),
-// tb_fc_layers (FC 3x3). tot = tổng 6 layer đo trên board.
+// tb_fc_layers (FC 3x3, 4x4, 8x4). tot = tổng 6 layer đo trên board.
 typedef struct { 
 	uint8_t r, c; 
 	uint64_t cyc[MODEL_NUM_LAYERS]; 
@@ -84,8 +87,8 @@ typedef struct {
 } Ref;
 static const Ref REFS[] = {
 	{7, 7, {21429, 104379, 124603, 113321, 3137, 222}, 367091,  "board + tb_tile_timing"},
-	{4, 4, {29949, 161349, 194341, 194837, 0, 0},      0,       "tb_tile_timing (conv)"},
-	{8, 4, {22929, 141669, 171877, 164117, 0, 0},      0,       "tb_tile_timing (conv)"},
+	{4, 4, {29949, 161349, 194341, 194837, 3410, 219}, 0,       "tb_tile_timing (conv) + tb_fc_layers (FC)"},
+	{8, 4, {22929, 141669, 171877, 164117, 3442, 223}, 0,       "tb_tile_timing (conv) + tb_fc_layers (FC)"},
 	{3, 3, {0, 0, 0, 0, 3755, 274},                    1097565, "board (tong) + tb_fc_layers (FC)"},
 	{6, 8, {0, 0, 0, 0, 0, 0},                         347003,  "board (tong)"},
 };
@@ -161,8 +164,9 @@ static const TblCol PHASE_COLS[] = {
 	{"Layer", 6, AL_LEFT, "layer"},   {"So o", 5, AL_RIGHT, "count"},   {"ru x cu", 7, AL_RIGHT, "shape"},
 	{"K", 4, AL_RIGHT, "k"},          {"N_out", 5, AL_RIGHT, "n_out"},  {"load", 5, AL_RIGHT, "load"},
 	{"lau", 3, AL_RIGHT, "launch"},   {"pre", 4, AL_RIGHT, "preload"},  {"comp", 5, AL_RIGHT, "compute"},
-	{"drain", 5, AL_RIGHT, "drain"},  {"post", 4, AL_RIGHT, "post"},    {"write", 5, AL_RIGHT, "write"},
-	{"hs", 3, AL_RIGHT, "handshake"}, {"Tong/o", 7, AL_RIGHT, "total"}, {"Load%", 6, AL_RIGHT, "load_pct"},
+	{"drain", 5, AL_RIGHT, "drain"},  {"post", 4, AL_RIGHT, "post"},    {"xs", 3, AL_RIGHT, "xs"},
+	{"write", 5, AL_RIGHT, "write"},  {"hs", 3, AL_RIGHT, "handshake"}, {"Tong/o", 7, AL_RIGHT, "total"},
+	{"Load%", 6, AL_RIGHT, "load_pct"},
 };
 static const int N_PHASE_COLS = (int)(sizeof(PHASE_COLS) / sizeof(PHASE_COLS[0]));
 
@@ -200,7 +204,7 @@ static void fill_layer_row(TblRow* row, const HwParams* hw, int i, const LayerRe
 static void print_phase_table(const LayerResult* res, uint32_t R, const TimingProfile* p, TblFormat fmt){
 	Tbl t = tbl_make(PHASE_COLS, N_PHASE_COLS, fmt, stdout);
 	t.indent = 2;
-	tbl_subtitle(stdout, fmt, 2, "Chi tiet 8 pha cua tung nhom o (chu ky moi o)");
+	tbl_subtitle(stdout, fmt, 2, "Chi tiet 9 pha cua tung nhom o (chu ky moi o)");
 	tbl_header(&t);
 	bool any_fc = false;
 	TblRow row;
@@ -211,7 +215,7 @@ static void print_phase_table(const LayerResult* res, uint32_t R, const TimingPr
 			TilePhase ph = tile_phase(s, R, p);
 			bool fc = is_fc(s->kind);
 			any_fc |= fc;
-			uint32_t v[8] = {ph.load, ph.launch, ph.preload, ph.compute, ph.drain, ph.post, ph.write, ph.handshake};
+			uint32_t v[9] = {ph.load, ph.launch, ph.preload, ph.compute, ph.drain, ph.post, ph.xs, ph.write, ph.handshake};
 
 			tbl_row_clear(&row);
 			row_s (&row, 0, j == 0 ? MODEL_LAYERS[i].name : "");
@@ -219,18 +223,19 @@ static void print_phase_table(const LayerResult* res, uint32_t R, const TimingPr
 			row_sf(&row, 2, "%ux%u", s->ru, s->cu);
 			row_u (&row, 3, s->k);
 			row_u (&row, 4, s->n_out);
-			for(int q = 0; q < 8; q++){                    // FC: tổng dùng công thức hằng số, không tách pha
-				if(fc) row_dash(&row, 5 + q);
-				else   row_u(&row, 5 + q, v[q]);
+			for(int q = 0; q < 9; q++){
+				if(!fc && q == 6) row_dash(&row, 5 + q);   // xs chỉ có ở FC
+				else              row_u(&row, 5 + q, v[q]);
 			}
-			if(fc){ row_sf(&row, 13, "%u*", ph.total); row_dash(&row, 14); }
-			else  { row_u(&row, 13, ph.total);         row_f(&row, 14, "%.1f", pct(ph.load, ph.total)); }
+			row_u(&row, 14, ph.total);
+			row_f(&row, 15, "%.1f", pct(ph.load, ph.total));
 			tbl_row(&t, &row);
 		}
 	}
 	tbl_end(&t);
 	if(any_fc)
-		tbl_note(stdout, fmt, 2, "* o FC: Tong/o = K*max(ru,cu) + (K+ru+cu) + fc_oh (%u), chua tach pha", p->fc_oh);
+		tbl_note(stdout, fmt, 2, "FC: xs = %u*cu + %u (FSM xs), fc_i32 write = 0; layer FC cong them fc_close (%u) + gpack_rows*k_len (%u*k_len, khi F_GAP_IN)",
+		         p->xs_per_col, p->xs_c, p->fc_close, p->gpack_rows);
 	tbl_note(stdout, fmt, 2, "lau = launch, hs = handshake (commit + phat o ke)");
 }
 

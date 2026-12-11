@@ -1,9 +1,9 @@
 /*
 	Kiểu dữ liệu cho mô hình PPA / DSE, dùng chung cho main_eval (run_perf) và run_timing.
-	- CostTable   : TimingProfile (hệ số 8 pha, timing_model.h) + hệ số diện tích / năng lượng.
+	- CostTable   : TimingProfile (hệ số các pha, timing_model.h) + hệ số diện tích / năng lượng.
 	- LayerMetrics, TotalPPA: kết quả của eval_layer / eval_model (estimator.h).
-	- Độ đúng thời gian (PROFILE_RTL_V1): conv0..conv3 lệch 0 chu kỳ so với RTL;
-	  tổng 6 layer lệch < 0.1 % so với board; FC còn lệch tới ~12 % vì fc_oh là hằng tạm.
+	- Độ đúng thời gian (PROFILE_RTL_V1): conv0..conv3, fc1, fc2 lệch 0 chu kỳ so với RTL
+	  ở mọi mảng đã đo; tổng 6 layer khớp board ở 3x3, 6x8, 7x7.
 	- LUT / năng lượng / công suất: hệ số CostTable là giả định, CHƯA hiệu chuẩn.
 	- Chi tiết: docs/model/perf_model.md.
 */

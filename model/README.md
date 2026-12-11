@@ -14,7 +14,7 @@ model/
   ecg/generated/     model_weights.h, model_graph.h (sinh bởi scripts/gen_c_model.py)
   perf/              mô hình hiệu năng
     tile_planner.*         chia ô giống RTL (conv1d_layer_top/controller, fmap_writer)
-    timing_model.*         chu kỳ theo 8 pha của ô, hệ số trong TimingProfile (PROFILE_RTL_V1)
+    timing_model.*         chu kỳ theo pha của ô (8 pha + xs cho FC), hệ số trong TimingProfile (PROFILE_RTL_V1)
     ppa_types.h, estimator.h   CostTable (chứa TimingProfile), LayerMetrics, TotalPPA; API eval_layer / eval_model
     analytical_model.cpp   check_layer_fit + eval_layer / eval_model (dùng tile_planner + timing_model)
     main_eval.cpp          bảng chi tiết 4x8 + quét DSE 1x1..9x9, chạy bằng scripts/run_perf.sh
@@ -39,7 +39,7 @@ g++ -O2 -DDBG -Imodel/c_ref/include -Imodel/common/include -Imodel/ecg/generated
 
 # Mô hình thời gian mới
 bash scripts/run_timing.sh                                         # 7x7, so với số đo
-bash scripts/run_timing.sh --array 7x7,4x4,8x4 --detail            # in 8 pha từng nhóm ô
+bash scripts/run_timing.sh --array 7x7,4x4,8x4 --detail            # in 9 pha từng nhóm ô
 bash scripts/run_timing.sh --sweep --array 3x3,4x4,6x8,7x7,8x4,4x8,8x8
 bash scripts/run_timing.sh --sweep --bpc 4 --overlap --array 7x7   # thử RTL cải tiến
 bash scripts/run_timing.sh --set post_c=2                          # đổi hệ số (xem --keys)
@@ -78,6 +78,10 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
     *   `gen_c_model.py --export <thư mục>` (mặc định `ml/export/ecg_seminar`); `sim_ecg.exe [thư mục golden]` (mặc định `ml/export/ecg_seminar/golden`). Model tự train sau này chỉ cần xuất cùng định dạng vào `ml/export/<tên>/`.
     *   Kiểm: `c_ref` in `RESULT: PASS` (logits `[3495, 296, -4674, -4022]`, pred 0, khớp golden); header sinh lại trùng bản trong git; đường dẫn sai thoát mã 1, thừa tham số thoát mã 2. Đóng tiêu chí M0 "`c_ref` in PASS".
 *   **Tài liệu:** `docs/model/` (`README.md`, `perf_model.md`, `hw_contract.md`, `table_print.md`); 4 hình PNG trong `docs/model/figures/` (luồng dữ liệu, 8 pha một ô, chia ô, quy trình kiểm chứng).
+*   **Tách pha FC, bỏ hằng `fc_oh = 55` (M1):**
+    *   Đo bằng monitor gắn vào `tb_fc_layers` (dòng `TILE`, `XS`, `LAYER_FC`) ở 3×3, 4×4, 7×7, 8×4. Sáu pha load…post của FC trùng công thức conv; FC thêm pha `xs = xs_per_col·cu + xs_c` (4·cu + 1, FSM post-PE `xs`); fc2 (`TK_FC_INT32`) có `write = 0`.
+    *   `layer_cycles`: layer FC cộng `fc_close` (6), thêm `gpack_rows·k_len` (3·68 = 204, trạng thái `L_GPACK`) khi có `F_GAP_IN`.
+    *   `TimingProfile`: bỏ `fc_oh`, thêm `xs_per_col`, `xs_c`, `fc_close`, `gpack_rows`; `TilePhase` thêm `xs`. `run_timing`: khóa `--set` mới, `--detail` in 9 pha (cột `xs`), `REFS` có thêm FC ở 4×4 và 8×4.
 
 ### [Verified] Kết quả kiểm chứng
 *   **Model cũ so với model mới** (cùng `run_perf`, 50 MHz; model cũ build lại từ `HEAD @ 7457648`):
@@ -94,6 +98,11 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 *   **Một số kết quả DSE** (chỉ cột thời gian đã kiểm chứng):
     *   6×6 (36 PE) 7.664 ms, nhanh hơn 4×8 (32 PE) 10.275 ms rõ rệt dù chỉ hơn 4 PE.
     *   8×9 (72 PE) 5.851 ms, chậm hơn 8×8 (64 PE) 5.440 ms.
+*   **Sau khi tách pha FC** (`run_timing`):
+    *   Mọi layer có số đo đều lệch **0 chu kỳ**: 6 layer ở 7×7, 4×4, 8×4; fc1, fc2 ở 3×3.
+    *   Tổng 6 layer so với board: 7×7 367,091, 6×8 347,003, 3×3 1,097,565, đều **0.000 %** (trước đó −0.082 %, −0.093 %, −0.005 %). 6×8 không dùng để rút hệ số FC.
+    *   FC trước khi tách pha lệch từ −9.53 % (fc1 7×7) đến +12.41 % (fc2 3×3).
+    *   `run_perf` đổi theo (ms): 3×3 21.951, 8×4 10.085, 4×8 10.282, 6×6 7.669, 8×8 5.447, 8×9 5.858. Thời gian 81/81 dòng sweep vẫn trùng `run_timing`.
 *   **`test_tile_planner`:** PASS (0 layer sai).
 *   Cột LUT, năng lượng, công suất dùng hệ số `CostTable` giả định, **chưa hiệu chuẩn**; không dùng để kết luận.
 
@@ -107,7 +116,8 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 7.  **Chuỗi định dạng sai `"$.2f"`:** sửa thành `"%.2f"`.
 
 ### [Next] Việc tiếp theo
-*   [ ] Tách pha FC để bỏ hằng `fc_oh` (fc1 còn lệch −9.5 % ở 7×7).
+*   [x] Tách pha FC để bỏ hằng `fc_oh` (FC giờ lệch 0 chu kỳ ở 3×3, 4×4, 7×7, 8×4).
+*   [ ] Đo FC khi `pad_next > 0` và khi `overlap`/`load_bpc > 1` (RTL chưa có).
 *   [ ] Kiểm tra tràn `ifmap_depth`; tính byte SRAM có đọc lặp cửa sổ theo `Kw`.
 *   [ ] Hiệu chuẩn `CostTable` (LUT, công suất) từ Quartus, hoặc làm năng lượng theo sự kiện.
 *   [ ] Gom `HW_DEFAULT` (`run_timing.cpp`) và `hw_base` (`main_eval.cpp`) vào `hw_presets.h`.
@@ -128,7 +138,7 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
     *   Hệ số các pha nằm trong `TimingProfile`. RTL đổi thì chỉ sửa profile, hoặc thêm profile mới.
     *   Hai tùy chọn mô phỏng RTL cải tiến: `load_bpc` (số byte nạp mỗi chu kỳ) và `overlap` (nạp chồng tính).
     *   Layer conv cộng thêm `2·pad_next·Cout + layer_close`.
-    *   FC tạm dùng hằng `fc_oh = 55`, chưa tách pha.
+    *   FC tạm dùng hằng `fc_oh = 55`, chưa tách pha (đã thay bằng pha `xs`, `fc_close`, `gpack_rows` ngày 2026-12-11).
 *   **Công cụ `run_timing` (`model/test/run_timing.cpp`, `scripts/run_timing.sh`):** chạy và in kết quả, không assert.
     *   Tùy chọn: `--array`, `--sweep`, `--detail`, `--set`, `--bpc`, `--overlap`, `--format`, `--csv`.
     *   Khi profile chưa bị đổi, công cụ tự so với số đo RTL và board.
@@ -162,7 +172,7 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 5.  **g++ thoát mã 1 mà không in lỗi trên Git Bash:** PATH thiếu `/c/msys64/ucrt64/bin`. Các script đều đã tự `export PATH`.
 
 ### [Next] Việc tiếp theo
-*   [ ] Tách pha FC (đo các trạng thái `XS_*`) để thay hằng `fc_oh`.
+*   [x] Tách pha FC (đo các trạng thái `XS_*`) để thay hằng `fc_oh` (xong 2026-12-11).
 *   [~] Kiểm tra fit cho cấu hình (xong 2026-12-11, trừ tràn `ifmap_depth`):
     *   [ ] bộ nhớ: `cout`, `feeder_depth`, `wgt_depth` đã có; chưa kiểm `ifmap_depth`;
     *   [x] `pe_rows` / `pe_cols` = 0;

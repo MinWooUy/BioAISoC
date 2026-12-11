@@ -17,16 +17,33 @@ typedef struct{
     uint32_t write_c;	// 1   write = n_out + write_c
     uint32_t handshake;	// 2   commit + phát ô kế
     uint32_t layer_close;// 5   đóng layer (conv)
-    uint32_t fc_oh;	// 55  phụ trội FC (TẠM: hằng số fit từ board, chưa tách pha)
+    uint32_t xs_per_col; // 4 xs = xs_per_col * cu + xs_c (FSM xs của FC)
+    uint32_t xs_c; // 1
+    uint32_t fc_close; // 6 Phần ngoài các tile của layer FC
+    uint32_t gpack_rows; // 3 L_GPACK = gpack_rows * k_len (Chỉ khi có F_GAP_IN)
     bool overlap;	// false: nạp xong mới tính (RTL hiện tại)
 }TimingProfile;
 
 static const TimingProfile PROFILE_RTL_V1 = {
-	6, 1, 1, 5, 3, 1, 1, 1, 2, 5, 55, false
+	6, 
+    1, 
+    1, 
+    5, 
+    3, 
+    1, 
+    1, 
+    1, 
+    2, 
+    5, 
+    4,
+    1,
+    6,
+    3, 
+    false
 };
 
 typedef struct{
-	uint32_t load, launch, preload, compute, drain, post, write, handshake;
+	uint32_t load, launch, preload, compute, drain, post, xs, write, handshake;
 	uint32_t total;
 }TilePhase;
 
