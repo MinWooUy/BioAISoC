@@ -1,6 +1,6 @@
 # Mô hình Hiệu năng & DSE (`model/perf/` + `model/test/`)
 
-Tài liệu này mô tả cách `BioAISoC` ước lượng số ô (tiling), số chu kỳ theo 8 pha khớp RTL, cũng như cách quét PPA / DSE cho các kích thước mảng PE khác nhau.
+Tài liệu này mô tả cách `BioAISoC` ước lượng số ô (tiling), số chu kỳ theo pha khớp RTL (8 pha cho conv, thêm pha `xs` cho FC), cũng như cách quét PPA / DSE cho các kích thước mảng PE khác nhau.
 
 ---
 
@@ -59,13 +59,13 @@ Ví dụ `conv3` trên mảng `7×7` có đủ 4 nhóm: `fr = 6, lr = 3, fc = 9,
 
 ---
 
-## 3. Mô hình thời gian 8 pha (`timing_model`)
+## 3. Mô hình thời gian theo pha (`timing_model`)
 
 Nguồn: [`model/perf/include/timing_model.h`](../../model/perf/include/timing_model.h), [`model/perf/src/timing_model.cpp`](../../model/perf/src/timing_model.cpp).
 
-### 3.1. Công thức 8 pha cho mỗi ô (`tile_phase`)
+### 3.1. Công thức pha cho mỗi ô (`tile_phase`)
 
-Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng PE là `R`, và cấu hình `TimingProfile p`:
+Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng PE là `R`, và cấu hình `TimingProfile p`. Ô conv có 8 pha (`xs = 0`); ô FC dùng cùng các pha đó và thêm pha `xs`:
 
 | Pha | Công thức chu kỳ | Ý nghĩa trên RTL |
 |---|---|---|
@@ -75,7 +75,8 @@ Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng 
 | `compute` | `k + ru + cu + p->compute_c` | Dòng dữ liệu chạy qua mảng systolic `ru × cu` |
 | `drain` | `cu + p->drain_c` | Xả kết quả tích lũy ra khỏi mảng |
 | `post` | `R + p->post_c` | Hậu xử lý (requant, ReLU, pool/GAP) |
-| `write` | `n_out + p->write_c` | Ghi FMap đầu ra về SRAM |
+| `xs` | `p->xs_per_col * cu + p->xs_c` (chỉ FC; conv = 0) | FSM post-PE `xs` của `conv1d_layer_top`: fc1 gộp hàng (`XS_RD → XS_C1 → XS_C2 → XS_COMB`), fc2 xuất int32 (`XS_I32`), 4 chu kỳ mỗi cột |
+| `write` | `n_out + p->write_c`; `0` với `TK_FC_INT32` | Ghi FMap đầu ra về SRAM (fc2 tự ghi trong pha `xs`, không qua writer) |
 | `handshake` | `p->handshake` | Commit ô hiện tại và phát lệnh cho ô kế tiếp |
 
 *(Lưu ý: $\lceil k / \text{load\_bpc} \rceil$ được cài đặt bằng chia nguyên `(k + load_bpc - 1) / load_bpc`.)*
@@ -86,15 +87,15 @@ Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng 
 
 ### 3.2. Tổng chu kỳ mỗi ô & Tổng chu kỳ mỗi layer (`layer_cycles`)
 
-- **Ô Conv / Pool / GAP:**
+- **Mọi loại ô (Conv / Pool / GAP / FC)** dùng chung một công thức; với conv thì `xs = 0`:
   - Chế độ tuần tự (`overlap == false`, RTL hiện tại):
-    $$\text{total} = \text{load} + \text{launch} + \text{preload} + \text{compute} + \text{drain} + \text{post} + \text{write} + \text{handshake}$$
-  - Chế độ nạp chồng tính (`overlap == true`, giả định cải tiến):
-    $$\text{total} = \max(\text{load}, \text{compute}) + \text{launch} + \text{preload} + \text{drain} + \text{post} + \text{write} + \text{handshake}$$
-- **Ô FC (`TK_FC_COMBINE` / `TK_FC_INT32`):**
-  $$\text{total} = k \cdot \max(ru, cu) + (k + cu + ru) + \text{fc\_oh}$$
+    $$\text{total} = \text{load} + \text{launch} + \text{preload} + \text{compute} + \text{drain} + \text{post} + \text{xs} + \text{write} + \text{handshake}$$
+  - Chế độ nạp chồng tính (`overlap == true`, giả định cải tiến; chưa đối chiếu RTL):
+    $$\text{total} = \max(\text{load}, \text{compute}) + \text{launch} + \text{preload} + \text{drain} + \text{post} + \text{xs} + \text{write} + \text{handshake}$$
 - **Tổng chu kỳ toàn layer:**
-  $$\text{cycles}_{\text{layer}} = \sum_{j=0}^{n_{\text{shapes}}-1} \text{total}_j \cdot \text{count}_j + \begin{cases} 2 \cdot \text{pad\_next} \cdot \text{cout} + \text{layer\_close} & \text{nếu là Conv / Pool / GAP} \\ 0 & \text{nếu là FC} \end{cases}$$
+  $$\text{cycles}_{\text{layer}} = \sum_{j=0}^{n_{\text{shapes}}-1} \text{total}_j \cdot \text{count}_j + \begin{cases} 2 \cdot \text{pad\_next} \cdot \text{cout} + \text{layer\_close} & \text{nếu là Conv / Pool / GAP} \\ \text{fc\_close} + [\text{F\_GAP\_IN}] \cdot \text{gpack\_rows} \cdot \text{k\_len} & \text{nếu là FC} \end{cases}$$
+  - Với FC, `gpack_rows · k_len` là trạng thái `L_GPACK` (gói 3 hàng `GAP_lo`, `GAP_hi`, `RR` × `k_len`; fc1 của ECG: 3 × 68 = 204 chu kỳ). `fc_close` là phần điều khiển đầu và cuối layer nằm ngoài các ô (đo được 6 chu kỳ ở cả fc1 và fc2, ở mọi kích thước mảng), đã trừ bước "phát ô kế" mà ô cuối không dùng.
+  - Ví dụ fc1 trên mảng `4×4`: 8 ô `3×4`, mỗi ô `278 + 1 + 9 + 78 + 5 + 5 + 17 + 5 + 2 = 400` chu kỳ; layer = `8·400 + 6 + 3·68 = 3,410`, khớp `tb_fc_layers`.
 
 ### 3.3. Bộ hệ số mặc định `PROFILE_RTL_V1`
 
@@ -110,14 +111,17 @@ Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng 
 | `write_c` | `1` | Hằng số cộng thêm của pha `write` |
 | `handshake` | `2` | Chu kỳ commit + phát ô kế |
 | `layer_close` | `5` | Chu kỳ đóng layer Conv |
-| `fc_oh` | `55` | Hằng số phụ trội tạm cho FC (fit từ board, chưa tách pha) |
+| `xs_per_col` | `4` | Số chu kỳ FSM `xs` cho mỗi cột (FC) |
+| `xs_c` | `1` | Hằng số cộng thêm của pha `xs` (FC) |
+| `fc_close` | `6` | Chu kỳ ngoài các ô của layer FC |
+| `gpack_rows` | `3` | Số hàng gói ở `L_GPACK` (layer FC có `F_GAP_IN`) |
 | `overlap` | `0` (`false`) | `0`: nạp xong mới tính; `1`: nạp chồng tính |
 
 ---
 
 ## 4. Kết quả kiểm chứng so với RTL & FPGA Board
 
-Toàn bộ số liệu tham chiếu dưới đây là số đo đã xác thực trên RTL `main @ 7457648` (lưu trực tiếp trong `REFS[]` của `model/test/run_timing.cpp` và `model/README.md`). Hai mảng `4×4` và `8×4` là **tập hold-out** (không dùng để fit hệ số `PROFILE_RTL_V1`).
+Toàn bộ số liệu tham chiếu dưới đây là số đo đã xác thực trên RTL `main @ 7457648` (lưu trực tiếp trong `REFS[]` của `model/test/run_timing.cpp` và `model/README.md`). Hai mảng `4×4` và `8×4` là **tập hold-out** cho conv (không dùng để fit hệ số conv). Hệ số FC (`xs_*`, `fc_close`, `gpack_rows`) được rút từ `tb_fc_layers` ở cả 4 mảng `3×3`, `4×4`, `7×7`, `8×4`; với FC, phép kiểm độc lập là tổng board ở `6×8` (mục 4.2).
 
 ### 4.1. Layer `conv0..conv3` (so từng layer với RTL / Board)
 
@@ -131,16 +135,22 @@ Toàn bộ số liệu tham chiếu dưới đây là số đo đã xác thực 
 
 | Mảng PE | Model (chu kỳ) | Board `[Đo]` (chu kỳ) | Sai lệch |
 |---|---:|---:|---:|
-| `7×7` | 366,790 | 367,091 | −0.082 % |
-| `6×8` | 346,680 | 347,003 | −0.093 % |
-| `3×3` | 1,097,506 | 1,097,565 | −0.005 % |
+| `7×7` | 367,091 | 367,091 | **0.000 %** |
+| `6×8` | 347,003 | 347,003 | **0.000 %** |
+| `3×3` | 1,097,565 | 1,097,565 | **0.000 %** |
 
-### 4.3. Phần sai lệch còn lại ở lớp FC (do dùng hằng `fc_oh = 55`)
+*Trước khi tách pha FC (hằng `fc_oh = 55`), ba sai lệch này là −0.082 %, −0.093 %, −0.005 %.*
 
-| Mảng PE | Sai lệch `fc1` | Sai lệch `fc2` | Nguồn đối chiếu |
-|---|---:|---:|---|
-| `7×7` | −9.5 % (3,137 `[Đo]`) | −0.9 % (222 `[Đo]`) | Board + `tb_tile_timing` |
-| `3×3` | −2.5 % (3,755 `[RTL]`) | +12.4 % (274 `[RTL]`) | `tb_fc_layers` |
+### 4.3. Layer `fc1`, `fc2` (so với `tb_fc_layers`)
+
+| Mảng PE | `fc1` `[RTL]` | `fc2` `[RTL]` | Model theo pha | Model cũ (`fc_oh = 55`): `fc1` / `fc2` |
+|---|---:|---:|---:|---:|
+| `7×7` | 3,137 (board khớp) | 222 (board khớp) | **0 chu kỳ** | −9.53 % / −0.90 % |
+| `3×3` | 3,755 | 274 | **0 chu kỳ** | −2.48 % / +12.41 % |
+| `4×4` | 3,410 | 219 | **0 chu kỳ** | −5.69 % / +0.46 % |
+| `8×4` | 3,442 | 223 | **0 chu kỳ** | −6.57 % / −1.35 % |
+
+Model cũ lệch vì: không có `L_GPACK` (204 chu kỳ ở fc1), không có `R` (pha `post`), coi `xs`/`write` là hằng trong khi chúng tăng theo `cu`, và cộng `fc_oh` cho cả ô `1×1` của fc2 ở `3×3`.
 
 ### 4.4. Quy trình kiểm chứng & cập nhật khi RTL thay đổi
 
@@ -195,7 +205,7 @@ Một layer bị đánh dấu `fits_hw = false` nếu vi phạm bất kỳ đi�
 | `--overlap` | tắt | Bật chế độ nạp chồng tính (`overlap = 1`) |
 | `--set KEY=VAL` | — | Đổi trực tiếp một hệ số trong `TimingProfile` |
 | `--keys` | — | Liệt kê tất cả `KEY` và giá trị hiện tại rồi thoát |
-| `--detail` | tắt | In thêm bảng phân rã 8 pha cho từng nhóm `TileShape` |
+| `--detail` | tắt | In thêm bảng phân rã 9 pha (8 pha + `xs`) cho từng nhóm `TileShape` |
 | `--sweep` | tắt | Chỉ in 1 dòng tổng cho mỗi mảng để so sánh nhanh |
 | `--format text\|md\|csv` | `text` | Định dạng xuất màn hình (`table_print.h`) |
 | `--csv FILE` | — | Ghi song song bảng layer dạng CSV thô ra file |
@@ -214,9 +224,10 @@ Một layer bị đánh dấu `fits_hw = false` nếu vi phạm bất kỳ đi�
 
 Người dùng cần nắm rõ 4 giới hạn kỹ thuật sau khi dùng số liệu từ `model/perf/` cho báo cáo hoặc quyết định thiết kế:
 
-1. **Nhánh FC chưa tách pha & chưa phản ánh `--bpc` / `--overlap` (`timing_model.cpp:19-20`):**
-   - Công thức hiện dùng `k * max(ru, cu) + (k + cu + ru) + fc_oh` với `fc_oh = 55` fit tạm từ board. Cần đo các trạng thái `XS_*` trên RTL để tách pha đầy đủ cho FC.
-2. **Kiểm tra an toàn khi `lp->n_shapes == 0` (`timing_model.cpp:37-38`):**
+1. **`--bpc` / `--overlap` và FC có `pad_next` chưa được đối chiếu RTL:**
+   - FC giờ dùng chung công thức pha với conv nên `--bpc`, `--overlap` cũng tác động lên FC, nhưng cả hai chế độ đều là giả định cải tiến, chưa có RTL để đo.
+   - `layer_cycles` không cộng phần đệm `2 · pad_next · cout` cho FC. RTL có đường `L_GSWAP → L_PAD`, nhưng W1 có `pad_next = 0` ở cả fc1 và fc2 nên chưa đo được trường hợp này.
+2. **Kiểm tra an toàn khi `lp->n_shapes == 0` (`timing_model.cpp:42-43`):**
    - Hiện `layer_cycles` đọc `lp->shapes[0].kind` trước khi kiểm tra `lp->n_shapes > 0`; dù `shapes[4]` đã zero-init trong `plan_layer`, nên đảo thứ tự kiểm tra để chặt chẽ hơn.
 3. **Ước lượng truy cập SRAM & kiểm tra fit IFMap còn giản lược (`analytical_model.cpp:11-41, 74-79`):**
    - `sram_rd_bytes` hiện dùng `in_bytes = out_len * cin` (chưa phản ánh việc loader đọc lặp cửa sổ trượt theo `Kw`).

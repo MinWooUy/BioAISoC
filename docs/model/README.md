@@ -34,12 +34,12 @@ Luồng dữ liệu của nhánh 2:
 | `model/ecg/generated/` | File sinh tự động: `model_graph.h` (6 layer ECG) và `model_weights.h` | **Không sửa tay**; sửa ở `gen_c_model.py` rồi chạy lại generator. |
 | `model/ppg/` | Thư mục chờ cho workload PPG | Hiện mới là placeholder, sẽ theo cùng cấu trúc `generated/` như `model/ecg/`. |
 | `model/perf/include/tile_planner.h`<br>`model/perf/src/tile_planner.cpp` | Chia ô (`plan_layer`) khớp đúng logic RTL `conv1d_layer_top` / `fmap_writer` | Gom các ô của 1 layer thành tối đa 4 nhóm `TileShape`. |
-| `model/perf/include/timing_model.h`<br>`model/perf/src/timing_model.cpp` | Tính chu kỳ theo 8 pha (`tile_phase`, `layer_cycles`) theo `TimingProfile` | Profile mặc định: `PROFILE_RTL_V1`. Xem [`perf_model.md`](perf_model.md). |
+| `model/perf/include/timing_model.h`<br>`model/perf/src/timing_model.cpp` | Tính chu kỳ theo pha (8 pha, thêm `xs` cho FC; `tile_phase`, `layer_cycles`) theo `TimingProfile` | Profile mặc định: `PROFILE_RTL_V1`. Xem [`perf_model.md`](perf_model.md). |
 | `model/perf/include/ppa_types.h`<br>`model/perf/include/estimator.h` | Khai báo `CostTable`, `LayerMetrics`, `TotalPPA` và API `eval_layer` / `eval_model` | Cầu nối chung cho cả `run_timing` và `main_eval`. |
 | `model/perf/src/analytical_model.cpp` | Cài đặt `check_layer_fit`, `eval_layer`, `eval_model` (dùng `tile_planner` + `timing_model`) | Ước lượng thêm băng thông SRAM, LUT/DSP/BRAM, năng lượng và công suất. |
 | `model/perf/src/main_eval.cpp` | CLI quét DSE mảng PE từ `1×1` đến `9×9` và in chi tiết mảng cơ sở `4×8 @ 50 MHz` | Gọi qua `scripts/run_perf.sh`. |
 | `model/perf/include/hw_presets.h` | File trống dự trữ cho các cấu hình phần cứng mẫu | Chưa dùng. |
-| `model/test/run_timing.cpp` | Công cụ CLI kiểm định timing, tách 8 pha, thử giả định RTL (`--bpc`, `--overlap`, `--set`) | Gọi qua `scripts/run_timing.sh`. |
+| `model/test/run_timing.cpp` | Công cụ CLI kiểm định timing, tách 9 pha, thử giả định RTL (`--bpc`, `--overlap`, `--set`) | Gọi qua `scripts/run_timing.sh`. |
 | `model/test/test_tile_planner.cpp` | Unit test kiểm tra số lượng ô của 6 layer ECG trên 5 mảng PE (`7×7`, `6×8`, `3×3`, `4×4`, `8×4`) | Biên dịch trực tiếp bằng `g++`. |
 | `model/README.md` | Nhật ký phát triển (`Development Log`), ghi lịch sử thay đổi và bug đã xử lý | Tài liệu tham khảo ổn định đặt trong `docs/`, changelog giữ ở `model/README.md`. |
 
@@ -49,13 +49,13 @@ Luồng dữ liệu của nhánh 2:
 
 > **Lưu ý môi trường Windows / MSYS2:** Khi gọi trực tiếp `/c/msys64/ucrt64/bin/g++.exe` từ Git Bash, **phải** thêm `/c/msys64/ucrt64/bin` vào `PATH` (và nên dùng `-static`), nếu không `g++` hoặc file `.exe` có thể thoát mã lỗi do thiếu DLL mà không in thông báo. Các script trong `scripts/` đã tự thiết lập sẵn `export PATH`.
 
-### 3.1. Chạy kiểm định timing & phân tích 8 pha (`run_timing`)
+### 3.1. Chạy kiểm định timing & phân tích pha (`run_timing`)
 
 ```bash
 # Chạy mặc định 7x7 @ 50 MHz, tự so sánh với số đo RTL/board
 bash scripts/run_timing.sh
 
-# In chi tiết 8 pha cho từng nhóm ô của nhiều mảng
+# In chi tiết 9 pha cho từng nhóm ô của nhiều mảng
 bash scripts/run_timing.sh --array 7x7,4x4,8x4 --detail
 
 # Quét nhanh nhiều cấu hình PE để so sánh
@@ -139,6 +139,6 @@ Chạy `python` này trước khi thêm MSYS2 vào `PATH` (python của MSYS2 kh
 ## 5. Đọc tiếp ở đâu?
 
 - **[`hw_contract.md`](hw_contract.md)** — Chi tiết toán học bit-exact, layout bộ nhớ, `LayerConfig`, cờ `F_*`, generator và `c_ref`.
-- **[`perf_model.md`](perf_model.md)** — Thuật toán `tile_planner`, công thức 8 pha `timing_model`, kết quả kiểm chứng so với RTL/board, tùy chọn CLI và giới hạn hiện tại.
+- **[`perf_model.md`](perf_model.md)** — Thuật toán `tile_planner`, công thức pha `timing_model` (8 pha + `xs` cho FC), kết quả kiểm chứng so với RTL/board, tùy chọn CLI và giới hạn hiện tại.
 - **[`table_print.md`](table_print.md)** — Hướng dẫn dùng thư viện in bảng `TEXT` / `MD` / `CSV` trong `model/common/`.
 - **[`origin.md`](../origin.md)** — Nguồn gốc các thư mục kế thừa từ dự án trước.
