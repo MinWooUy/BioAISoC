@@ -1,8 +1,7 @@
 #include <stdio.h>
 #include <math.h>
 
-#include "hw_contract.h"
-#include "ppa_types.h"
+#include "estimator.h"
 
 static uint32_t ceil_div(uint32_t a, uint32_t b){
 	return (a + b - 1) / b;
@@ -10,6 +9,14 @@ static uint32_t ceil_div(uint32_t a, uint32_t b){
 
 // kiểm tra layer có vừa với giới hạn phần cứng HwParams không
 static bool check_layer_fit(const LayerConfig* L, const HwParams* hw){
+	if(hw->pe_rows == 0 || hw->pe_cols == 0){
+		return false;
+	}
+
+	if(L->pool && hw->pe_rows < 2){
+		return false;
+	}
+
 	// Số kênh vượt quá số kênh tối đa
 	if(L->cout > hw->cout_max){
 		return false;
@@ -39,21 +46,29 @@ LayerMetrics eval_layer(const LayerConfig* L, const HwParams* hw, const CostTabl
 	m.name = L->name; // Metrics m: tên
 	m.fits_hw = check_layer_fit(L, hw); // Kiểm tra có thỏa giới hạn HW không?
 
-	// Số hàng PE thực dùng: pool cần cặp 2 hàng, FC dùng min(rows, out_len)
-	uint32_t rows = L->pool ? (hw->pe_rows >= 2 ? 2 : 1) : hw->pe_rows;
-	if(rows > L->out_len){
-		rows = L->out_len;
+	// Mảng rỗng: dừng trước plan_layer (bên trong có phép chia cho pe_cols)
+	if(hw->pe_rows == 0 || hw->pe_cols == 0) return m;
+
+	// Chia ô và tính chu kỳ giống RTL
+	LayerPlan plan = plan_layer(L, hw);
+	m.rows_used = plan.row_per_tile;
+	m.tiles = plan.n_tiles;
+	m.n_shapes = plan.n_shapes;
+	m.cycles = layer_cycles(L, &plan, hw->pe_rows, &cost->timing);
+
+	// Chu kỳ pha load = tổng (load của 1 tile) x (số tile) quả từng nhóm tile
+	for(uint32_t j = 0; j < plan.n_shapes; j++){
+		TilePhase ph = tile_phase(&plan.shapes[j], hw->pe_rows, &cost->timing);
+		m.load_cycles += (uint64_t)ph.load * plan.shapes[j].count;
 	}
-	m.rows_used = rows;
 
-	// 1 tile = row x col
-	uint32_t row_tiles = ceil_div(L->out_len, rows);
+	// MAC theo thuật toán: layer row-combine (fc1) chỉ có 1 vị trí
+	uint64_t pos = (L->flags & F_ROW_COMBINE) ? 1 : L->out_len;
+	m.macs = pos * L->cout * L->k_len;
+
+	// Dùng cho ước lượng SRAM bên dưới
+	uint32_t row_tiles = ceil_div(L->out_len, plan.row_per_tile);
 	uint32_t col_tiles = ceil_div(L->cout, hw->pe_cols);
-	m.tiles = row_tiles * col_tiles; 
-
-	// MACs & Cycles có hiệu chuẩn
-	m.macs = (uint64_t)L->out_len * L->cout * L->k_len;
-	m.cycles = (uint64_t)m.tiles * (L->k_len + cost->tile_overhead_cyc) + cost->layer_setup_cyc;
 
 	// Ước lượng truy cập SRAM (bytes)
 	uint64_t in_bytes = (uint64_t)L->out_len * L->cin;
@@ -72,16 +87,11 @@ LayerMetrics eval_layer(const LayerConfig* L, const HwParams* hw, const CostTabl
 }
 
 // Đánh giá toàn mạng
-TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw, const CostTable* cost, bool print_detail){
+TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw, const CostTable* cost, LayerMetrics* per_layer){
 	TotalPPA tot = {};
 	tot.all_fit = true;
 	uint64_t tot_rd = 0;
 	uint64_t tot_wr = 0;
-
-	if(print_detail){
-		printf("\n%-8s %4s %10s %8s %10s %9s %7s\n", "Layer", "Fit", "MACs", "Tiles", "Cycles", "Time(ms)", "Utilization(%)");
-		printf("------------------------------------------------------------------------------------\n");
-	}
 
 	for(int i = 0; i < n_layers; i++){
 		LayerMetrics m = eval_layer(&layers[i], hw, cost);
@@ -92,9 +102,7 @@ TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw,
 		tot_rd += m.sram_rd_bytes;
 		tot_wr += m.sram_wr_bytes;
 
-		if(print_detail){
-			printf("%-8s %4s %10llu %8u %10llu %9.3f %6.1f%%\n",m.name, m.fits_hw ? "OK" : "NO", (unsigned long long)m.macs, m.tiles, (unsigned long long)m.cycles, m.latency_ms, m.pe_util_pct);
-		}
+		if(per_layer) per_layer[i] = m;
 	}
 
 	uint32_t pes = (uint32_t) hw->pe_rows * hw->pe_cols;

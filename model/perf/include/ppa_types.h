@@ -1,23 +1,27 @@
 /*
-	Mô Phỏng DSE
-	- Sai số khoảng: <5-10%
-	- Quét kích thước mảng PR (3x3 -> 16x16 ...)
-	- Vẽ đồ thị Pareto (GOPs, Area/Energy)
+	Kiểu dữ liệu cho mô hình PPA / DSE, dùng chung cho main_eval (run_perf) và run_timing.
+	- CostTable   : TimingProfile (hệ số 8 pha, timing_model.h) + hệ số diện tích / năng lượng.
+	- LayerMetrics, TotalPPA: kết quả của eval_layer / eval_model (estimator.h).
+	- Độ đúng thời gian (PROFILE_RTL_V1): conv0..conv3 lệch 0 chu kỳ so với RTL;
+	  tổng 6 layer lệch < 0.1 % so với board; FC còn lệch tới ~12 % vì fc_oh là hằng tạm.
+	- LUT / năng lượng / công suất: hệ số CostTable là giả định, CHƯA hiệu chuẩn.
+	- Chi tiết: docs/model/perf_model.md.
 */
 
 #ifndef PPA_TYPES
 #define PPA_TYPES
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "timing_model.h"
+
 // Hệ số hiệu chuẩn (lấy từ RTL sim / Synthesis / Power Analyzer)
 typedef struct{
-	// Hiệu chuẩn chu kỳ
-	uint32_t tile_overhead_cyc; // Độ trễ nạp + xả mỗi tile 
-	uint32_t layer_setup_cyc; // Chu kỳ cấu hình mỗi layer (t_cfg)
-	
+	TimingProfile timing;
+
 	// Mô hình diện tích (FPGA: LUT, DSP, BRAM)
 	double base_ctrl_lut; // LUT cố định: UART, CONTROLLER, AGU
 	double lut_per_pe;	// LUT cho 1 pe
@@ -37,6 +41,8 @@ typedef struct{
 	bool fits_hw;
 	uint32_t rows_used;
 	uint32_t tiles;
+	uint32_t n_shapes;
+	uint64_t load_cycles;
 	uint64_t macs;
 	uint64_t cycles;
 	uint64_t sram_rd_bytes;
