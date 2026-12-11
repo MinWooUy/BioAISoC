@@ -64,7 +64,7 @@ module tb_feed_lane();
       if (o_valid === 1'b1) begin
         if (o_data !== 8'hA1) begin
           $display("FAILED: gia tri dau ra %h, mong doi A1 (cyc=%0d)", o_data, cyc);
-          $stop;
+          $finish;
         end
         got = 1;
       end
@@ -85,7 +85,7 @@ module tb_feed_lane();
 
     rd_en = 1'b0;
     $display("FEED_LANE PASSED!");
-    $stop;
+    $finish;
   end
 
 endmodule

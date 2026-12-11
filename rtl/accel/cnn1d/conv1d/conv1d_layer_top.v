@@ -114,8 +114,7 @@ module conv1d_layer_top #(
 	localparam R1 = (ARRAY_ROWS >= 2) ? 1 : 0;
 	localparam R2 = (ARRAY_ROWS >= 3) ? 2 : 0;
 
-	localparam L_IDLE = 3'd0, L_PAD = 3'd1, L_RUN = 3'd2, L_FIN = 3'd3,
-	           L_GPACK = 3'd4, L_GSWAP = 3'd5, L_PRED = 3'd6;
+	localparam L_IDLE = 3'd0, L_PAD = 3'd1, L_RUN = 3'd2, L_FIN = 3'd3, L_GPACK = 3'd4, L_GSWAP = 3'd5, L_PRED = 3'd6;
 	reg [2:0] lstate;
 
 	wire [CFG_W-1:0] len_post = pool_q ? (out_len_q >> 1) : out_len_q;

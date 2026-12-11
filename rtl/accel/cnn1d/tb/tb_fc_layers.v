@@ -52,6 +52,140 @@ module tb_fc_layers;
 		.o_busy(busy), .o_done(done), .o_err(err)
 	);
 
+	integer i, beat, errors, cyc0, cyc_fc1, cyc_fc2;
+	// ------------------------------------------------------------------ monitor
+	integer cyc = 0;
+	always @(posedge clk) cyc <= cyc + 1;
+
+	// Gia tri state cua cac FSM (khop localparam trong RTL)
+	localparam T_LOAD_START = 3'd1, T_CORE_START = 3'd3, T_DONE = 3'd5;
+	localparam C_LOAD = 3'd1, C_COMPUTE = 3'd2, C_DRAIN = 3'd3, C_DONE = 3'd4, C_PRE_KICK = 3'd5, C_PRE_WAIT = 3'd6;
+
+	wire [2:0] tile_st = dut.u_tile.state_q;
+	wire [2:0] core_st = dut.u_tile.u_compute_core.u_controller.state;
+
+	integer layer;                 // layer dang chay (tb gan)
+	integer in_tile;               // 1 giua t_start va t_commit
+	integer tile_idx, tiles_seen, tiles_bad;
+	integer tk, tru, tcu, n_wr;
+	integer t_start, t_ldst, t_loaded, t_cload, t_ckick, t_cwait, t_ccomp, t_cdrain, t_cdone;
+	integer t_post, t_postv, t_wstart, t_wdone, t_commit;
+	integer t_xs0, t_xs1; // fsm
+	integer t_lstart, t_gpack, t_gswap, t_run, t_pred, t_fin, t_ldone; // mốc cấp layer
+	integer lbeat; // nhịp layer dang chạy
+
+	initial begin
+		in_tile = 0; tile_idx = 0; tiles_seen = 0; tiles_bad = 0; n_wr = 0;
+	end
+
+	task clear_stamps;
+		begin
+			t_xs0 = -1; t_xs1 = -1;
+			t_start = -1; t_ldst = -1; t_loaded = -1; t_cload = -1; t_ckick = -1; t_cwait = -1; t_ccomp = -1;
+			t_cdrain = -1; t_cdone = -1; t_post = -1; t_postv = -1; t_wstart = -1; t_wdone = -1; t_commit = -1;
+			n_wr = 0;
+		end
+	endtask
+
+	// moc phai tang dan va du 13 moc; sai thi tinh vao tiles_bad
+	function ordered;
+		input integer dummy;
+		reg common;
+		begin
+			common = (t_start >= 0) && (t_ldst >= t_start) && (t_loaded >= t_ldst) && (t_cload >= t_loaded) && (t_ckick >= t_cload) &&
+						(t_cwait >= t_ckick) && (t_ccomp >= t_cwait) && (t_cdrain >= t_ccomp) && (t_cdone >= t_cdrain) && (t_post >= t_ccomp) && (t_postv >= t_post) &&
+						(t_xs0 >= t_postv) && (t_xs1 >= t_xs0);
+
+			if(layer == 5) begin
+				ordered = common && (t_wstart < 0) && (t_commit >= t_xs1) && (n_wr == 0);
+			end else begin
+				ordered = common && (t_wstart >= t_xs1) && (t_wdone >= t_wstart) && (t_commit >= t_wdone) && (n_wr > 0);
+			end
+		end
+	endfunction
+
+	always @(posedge clk) begin
+		if (!reset) begin
+			// bat dau o: xoa moc, ghi K, ru, cu cua o
+			if (dut.ctrl_tile_start) begin
+				clear_stamps;
+				in_tile = 1;
+				t_start = cyc;
+				tk = dut.ctrl_k_len; tru = dut.ctrl_rows; tcu = dut.ctrl_cols;
+			end
+			if (in_tile) begin
+				if(t_xs0 < 0 && dut.xs != 3'd0) t_xs0 = cyc;
+				if(t_xs1 < 0 && (dut.comb_fire || dut.xs_done)) t_xs1 = cyc;
+				if (t_ldst   < 0 && tile_st == T_LOAD_START) t_ldst   = cyc;
+				if (t_loaded < 0 && tile_st == T_CORE_START) t_loaded = cyc;
+				if (t_cload  < 0 && core_st == C_LOAD)       t_cload  = cyc;
+				if (t_ckick  < 0 && core_st == C_PRE_KICK)   t_ckick  = cyc;
+				if (t_cwait  < 0 && core_st == C_PRE_WAIT)   t_cwait  = cyc;
+				if (t_ccomp  < 0 && core_st == C_COMPUTE)    t_ccomp  = cyc;
+				if (t_cdrain < 0 && core_st == C_DRAIN)      t_cdrain = cyc;
+				if (t_cdone  < 0 && core_st == C_DONE)       t_cdone  = cyc;
+				if (t_post   < 0 && dut.u_tile.g_post.post_fire) t_post = cyc;
+				if (t_postv  < 0 && dut.u_tile.o_post_valid)     t_postv = cyc;
+				if (t_wstart < 0 && dut.writer_start)        t_wstart = cyc;
+				if (t_wdone  < 0 && dut.writer_done)         t_wdone  = cyc;
+				if (dut.wr_en_w || dut.gap_en_w)             n_wr = n_wr + 1;
+				if (dut.tile_commit) begin
+					t_commit = cyc;
+					tiles_seen = tiles_seen + 1;
+					if (!ordered(0)) begin
+						tiles_bad = tiles_bad + 1;
+						if (tiles_bad < 10) $display("[FAIL] layer %0d o %0d: moc khong du hoac khong tang dan", layer, tile_idx);
+					end
+					$display("TILE,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+						layer, tile_idx, tk, tru, tcu,
+						t_start, t_ldst, t_loaded, t_cload, t_ckick, t_cwait, t_ccomp, t_cdrain, t_cdone,
+						t_post, t_postv, t_wstart, t_wdone, t_commit, n_wr);
+					$display("XS, %0d, %0d, %0d, %0d, %0d", layer, beat, tile_idx, t_xs0, t_xs1);
+					tile_idx = tile_idx + 1;
+					in_tile = 0;
+				end
+			end
+		end
+	end
+
+	localparam L_RUN = 3'd2, L_FIN = 3'd3, L_GPACK = 3'd4, L_GSWAP = 3'd5, L_PRED = 3'd6;
+
+	reg[2:0] lst_d = 3'd0;
+	reg done_d = 1'b0;
+
+	always @(posedge clk) begin
+		if(!reset) begin
+			if(layer_start) begin
+				t_lstart = cyc;
+				lbeat = beat;
+				t_gpack = -1;
+				t_gswap = -1;
+				t_run = -1;
+				t_pred = -1;
+				t_fin = -1;
+				t_ldone = -1;
+			end
+
+			if(dut.lstate != lst_d)
+				case (dut.lstate)
+					L_GPACK: t_gpack = cyc;
+					L_GSWAP: t_gswap = cyc;
+					L_RUN: t_run = cyc;
+					L_PRED: t_pred = cyc;
+					L_FIN: t_fin = cyc;
+					default: ;
+				endcase // dut.lstate
+			
+			if(done && !done_d) begin
+				t_ldone = cyc;
+				$display("LAYER_FC, %0d, %0d, %0d, %0d, %0d, %0d, %0d, %0d, %0d", layer, lbeat, t_lstart, t_gpack, t_gswap, t_run, t_pred, t_fin, t_ldone);
+			end
+
+			lst_d <= dut.lstate;
+			done_d <= done;
+		end
+	end 
+
 	reg [7:0]  w1 [0:2175];
 	reg [31:0] b1 [0:31];
 	reg [7:0]  so [0:31];
@@ -64,7 +198,6 @@ module tb_fc_layers;
 	reg [31:0] lmem [0:NB*4-1];
 	reg [7:0]  pmem [0:NB-1];
 
-	integer i, beat, errors, cyc0, cyc_fc1, cyc_fc2;
 	reg [31:0] got32;
 
 	function [7:0] rd_bank; // bank DOC cua ifmap
@@ -117,6 +250,11 @@ module tb_fc_layers;
 		$readmemh("sim/hex/fc_h.hex", hmem);  $readmemh("sim/hex/fc_logits.hex", lmem);
 		$readmemh("sim/hex/fc_pred.hex", pmem);
 		errors = 0;
+
+		$display("XS_HEADER,layer,beat,idx,t_xs0,t_xs1");
+		$display("LAYER_FC_HEADER,layer,beat,t_lstart,t_gpack,t_gswap,t_run,t_pred,t_fin,t_ldone");
+		$display("CONFIG,%0d,%0d", ARRAY_ROWS, ARRAY_COLS);
+
 		repeat (4) @(negedge clk);
 		reset = 0;
 		repeat (2) @(negedge clk);
@@ -154,6 +292,7 @@ module tb_fc_layers;
 			end
 			@(negedge clk); bias_wr_en = 0; shift_wr_en = 0;
 			w_base = W1_BASE; b_base = B1_BASE;
+			layer = 4; tile_idx = 0;
 			run_layer(3, 32, 68, 4'b1100, cyc_fc1);
 			for (i = 0; i < 32; i = i + 1)
 				if (rd_bank(i) !== hmem[beat*32 + i]) begin
@@ -170,6 +309,7 @@ module tb_fc_layers;
 				@(negedge clk); bias_wr_en = 0;
 			end
 			w_base = W2_BASE; b_base = B2_BASE;
+			layer = 5; tile_idx = 0;
 			run_layer(1, 4, 32, 4'b0011, cyc_fc2);
 			for (i = 0; i < 4; i = i + 1) begin
 				got32 = {rd_bank(4*i + 3), rd_bank(4*i + 2), rd_bank(4*i + 1), rd_bank(4*i)};
@@ -191,6 +331,7 @@ module tb_fc_layers;
 		else if (errors == 0)
 			$display("PASS tb_fc_layers %0dx%0d: FC1 + FC2 + argmax khop golden %0d nhip", ARRAY_ROWS, ARRAY_COLS, NB - FIRST_BEAT);
 		else $display("[FAIL] tb_fc_layers: %0d loi", errors);
+		repeat(2) @(negedge clk);
 		$finish;
 	end
 
