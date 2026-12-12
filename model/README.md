@@ -17,7 +17,7 @@ model/
     timing_model.*         chu kỳ theo pha của ô (8 pha + xs cho FC), hệ số trong TimingProfile (PROFILE_RTL_V1)
     ppa_types.h, estimator.h   CostTable (chứa TimingProfile), LayerMetrics, TotalPPA; API eval_layer / eval_model
     analytical_model.cpp   check_layer_fit + eval_layer / eval_model (dùng tile_planner + timing_model)
-    main_eval.cpp          quét mảng x tần số theo ràng buộc, chọn WINNER, dashboard + chi tiết layer; scripts/run_perf.sh
+    main_eval.cpp          quét mảng x tần số theo ràng buộc, chọn WINNER, dashboard + chi tiết layer + SUMMARY; scripts/run_perf.sh
     hw_presets.h           đang trống (dự kiến gom HwParams mẫu)
   test/              run_timing.cpp (kiểm chứng với số đo, dùng chung eval_layer), test_tile_planner.cpp
   scripts/           gen_c_model.py
@@ -49,7 +49,7 @@ bash scripts/run_timing.sh --sweep --array 3x3,7x7 --format csv > build/sweep.cs
 # Đánh giá PPA và quét DSE (chi tiết 4x8 + bảng 1x1..9x9 có cột Fit)
 bash scripts/run_perf.sh
 bash scripts/run_perf.sh --format md  > build/perf_sweep.md
-bash scripts/run_perf.sh --format csv > build/perf_sweep.csv      # CSV: đủ 243 ứng viên, cột check
+bash scripts/run_perf.sh --format csv > build/perf_sweep.csv      # CSV: đủ ứng viên, cột check
 
 # Unit test tile planner
 g++ -std=c++17 -Wall -Wextra -Imodel/c_ref/include -Imodel/perf/include -Imodel/ecg/generated \
@@ -61,6 +61,27 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 `-Imodel/common/include model/common/src/table_print.cpp` (mẫu: `scripts/run_timing.sh`).
 
 ---
+
+## 2026-12-12 — `run_perf` theo mẫu chọn cấu hình, hiệu chuẩn diện tích & công suất từ Quartus
+
+### [Done] Những việc đã làm
+*   **`main_eval.cpp` in 4 phần (tiếng Anh):** `[1] HARDWARE DECISION` (quét mảng 1×1..9×9 × tần số theo ràng buộc, chỉ in cấu hình đạt, OPTIONS theo 7 mục tiêu, WINNER), `[2] METRIC DASHBOARD` (mỗi chỉ số có nhãn nguồn), `[3] PER-LAYER DETAIL` của WINNER, `[4] SUMMARY` (mức tin cậy, lệnh chạy lại). CSV xuất đủ ứng viên với cột `check`.
+*   **Cờ dòng lệnh:** `--freqs`, `--lat-max`, `--fps-min`, `--pwr-max`, `--lut-max`, `--dsp-max`, `--fmax`, `--objective`, `--help`.
+*   **Mục tiêu mặc định `minpe`** (đạt latency với ít PE nhất): chỉ dựa trên số đã kiểm chứng.
+*   **`TotalPPA`** thêm `load_cycles`, `sram_rd_bytes`, `sram_wr_bytes`.
+*   **Hiệu chuẩn `CostTable` từ Quartus 18.1** (3×3, 6×8, 7×7; chi tiết `docs/model/perf_model.md` mục 5.3):
+    *   LE = 13 347 + 596.4·PE (cũ 1 800 + 120·PE); bộ nhân 9-bit = 8 cố định (cũ 1 DSP/PE).
+    *   Công suất = 90.9 + 8.76 + (80.7 + 3.41·PE)·f/50 MHz mW; năng lượng = công suất × latency. Bỏ `e_mac_pj`, `e_sram_*`.
+    *   Số M9K đếm theo cấu trúc bộ nhớ RTL: 2 bank ifmap + 2 bank weight + bias + 3 RAM nhỏ + (R + C) FIFO feeder + (R − 2) trễ skew. Bỏ `bram_kb_per_block`.
+    *   Giới hạn mặc định: LE ≤ 44 784 (90 % chip), M9K ≤ 182, f ≤ 50.21 MHz (fmax nhỏ nhất).
+*   **Tràn bank IFMAP:** `check_layer_fit` kiểm tra vùng vào `(out_len + Kw − 1)·cin` và vùng ra `(len_post + 2·pad_next)·cout` (fc2: `4·cout + 1`) theo địa chỉ RTL. Mạng ECG cần tối đa 3 008 / 4 096 B. Thêm cờ `--ifmap-depth`, nhãn trượt `ifmap`, dòng dashboard "IFMAP bank peak" `[D]`.
+*   **Lưu lượng SRAM** tính theo từng nhóm ô: đọc `K·(ru + cu) + 4·cu`, ghi `n_out` (trừ ô GAP) + đệm + đóng gói GAP / INT32 / argmax. Khớp từng byte với bộ đếm trong mô phỏng RTL; nhãn đổi `[A]` → `[V]`.
+
+### [Verified] Kết quả kiểm chứng
+*   LE model so với Quartus: 3×3 +0.2 %, 6×8 −2.9 %, 7×7 +2.9 %. Công suất: +0.4 %, −4.5 %, +4.6 %. M9K: 7×7 63 (khớp), 3×3 51 so với 50.
+*   Mặc định (50 MHz, latency ≤ 10 ms): 12/81 cấu hình đạt; WINNER 6×5 (30 PE) 8.940 ms, 31 239 LE (62.8 %), 282.7 mW. Min latency: 6×8 6.940 ms (đã đo trên board).
+*   Chu kỳ từng layer của WINNER trùng `run_timing --array 6x5`.
+*   Các mảng từ 53 PE trở lên vượt 90 % LE; 8×8, 9×8, 9×9 vượt 100 % chip.
 
 ## 2026-12-11 — Gộp mô hình thời gian vào `analytical_model` / `run_perf`, tài liệu và sơ đồ
 
@@ -104,7 +125,7 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
     *   FC trước khi tách pha lệch từ −9.53 % (fc1 7×7) đến +12.41 % (fc2 3×3).
     *   `run_perf` đổi theo (ms): 3×3 21.951, 8×4 10.085, 4×8 10.282, 6×6 7.669, 8×8 5.447, 8×9 5.858. Thời gian 81/81 dòng sweep vẫn trùng `run_timing`.
 *   **`test_tile_planner`:** PASS (0 layer sai).
-*   Cột LUT, năng lượng, công suất dùng hệ số `CostTable` giả định, **chưa hiệu chuẩn**; không dùng để kết luận.
+*   Cột LUT, năng lượng, công suất lúc này còn dùng hệ số `CostTable` giả định; đã hiệu chuẩn từ Quartus ngày 2026-12-12 (`docs/model/perf_model.md` mục 5.3).
 
 ### [Bugs & Fixes] Các lỗi đã gặp và cách khắc phục
 1.  **Lỗi gọi hàm mơ hồ (ambiguous overload) khi gọi `eval_model(..., NULL)`:** `main_eval.cpp` còn dòng khai báo cũ `eval_model(..., bool print_detail)`. Xoá khai báo cũ, chỉ include `estimator.h`.
@@ -118,8 +139,11 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 ### [Next] Việc tiếp theo
 *   [x] Tách pha FC để bỏ hằng `fc_oh` (FC giờ lệch 0 chu kỳ ở 3×3, 4×4, 7×7, 8×4).
 *   [ ] Đo FC khi `pad_next > 0` và khi `overlap`/`load_bpc > 1` (RTL chưa có).
-*   [ ] Kiểm tra tràn `ifmap_depth`; tính byte SRAM có đọc lặp cửa sổ theo `Kw`.
-*   [ ] Hiệu chuẩn `CostTable` (LUT, công suất) từ Quartus, hoặc làm năng lượng theo sự kiện.
+*   [x] Kiểm tra tràn `ifmap_depth` (2026-12-12).
+*   [x] Hiệu chuẩn `CostTable` (LE, bộ nhân 9-bit, công suất) từ Quartus 3×3, 6×8, 7×7 (2026-12-12).
+*   [x] Hiệu chuẩn số M9K theo bảng RAM của Quartus (2026-12-12).
+*   [x] Lưu lượng SRAM khớp mô phỏng RTL (2026-12-12).
+*   [ ] Công suất có toggle từ mô phỏng (VCD/SAF); đối chiếu M9K ở 6×8 khi build lại.
 *   [ ] Gom `HW_DEFAULT` (`run_timing.cpp`) và `hw_base` (`main_eval.cpp`) vào `hw_presets.h`.
 *   [ ] `layer_cycles`: kiểm `n_shapes > 0` trước khi đọc `shapes[0]`.
 *   [x] Sửa chú thích đầu `ppa_types.h` ("sai số < 5–10 %" đã lỗi thời) và phần đầu `scripts/run_perf.sh` (cách dùng, file build).
