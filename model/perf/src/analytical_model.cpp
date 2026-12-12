@@ -99,11 +99,16 @@ TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw,
 		tot.total_macs += m.macs;
 		tot.total_cycles += m.cycles;
 		tot.total_tiles += m.tiles;
+		tot.load_cycles += m.load_cycles;
+
 		tot_rd += m.sram_rd_bytes;
 		tot_wr += m.sram_wr_bytes;
 
 		if(per_layer) per_layer[i] = m;
 	}
+
+	tot.sram_rd_bytes = tot_rd;
+	tot.sram_wr_bytes = tot_wr;
 
 	uint32_t pes = (uint32_t) hw->pe_rows * hw->pe_cols;
 	double t_sec = (double)tot.total_cycles / (double)hw->clk_hz;

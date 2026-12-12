@@ -17,7 +17,7 @@ model/
     timing_model.*         chu kỳ theo pha của ô (8 pha + xs cho FC), hệ số trong TimingProfile (PROFILE_RTL_V1)
     ppa_types.h, estimator.h   CostTable (chứa TimingProfile), LayerMetrics, TotalPPA; API eval_layer / eval_model
     analytical_model.cpp   check_layer_fit + eval_layer / eval_model (dùng tile_planner + timing_model)
-    main_eval.cpp          bảng chi tiết 4x8 + quét DSE 1x1..9x9, chạy bằng scripts/run_perf.sh
+    main_eval.cpp          quét mảng x tần số theo ràng buộc, chọn WINNER, dashboard + chi tiết layer; scripts/run_perf.sh
     hw_presets.h           đang trống (dự kiến gom HwParams mẫu)
   test/              run_timing.cpp (kiểm chứng với số đo, dùng chung eval_layer), test_tile_planner.cpp
   scripts/           gen_c_model.py
@@ -49,7 +49,7 @@ bash scripts/run_timing.sh --sweep --array 3x3,7x7 --format csv > build/sweep.cs
 # Đánh giá PPA và quét DSE (chi tiết 4x8 + bảng 1x1..9x9 có cột Fit)
 bash scripts/run_perf.sh
 bash scripts/run_perf.sh --format md  > build/perf_sweep.md
-bash scripts/run_perf.sh --format csv > build/perf_sweep.csv      # CSV chỉ có bảng sweep
+bash scripts/run_perf.sh --format csv > build/perf_sweep.csv      # CSV: đủ 243 ứng viên, cột check
 
 # Unit test tile planner
 g++ -std=c++17 -Wall -Wextra -Imodel/c_ref/include -Imodel/perf/include -Imodel/ecg/generated \

@@ -58,6 +58,10 @@ typedef struct{
 	uint64_t total_macs;
 	uint64_t total_cycles;
 	uint64_t total_tiles;
+	uint64_t load_cycles; // Tổng chu kỳ pha load của cả mạng
+	uint64_t sram_rd_bytes; // Tổng byte đọc SRAM
+	uint64_t sram_wr_bytes; // Tổng byte ghi SRAM
+
 	double latency_ms;
 	double peak_gops;
 	double eff_gops;
