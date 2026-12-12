@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 
 # Mục đích: build và chạy đánh giá PPA + quét DSE (model/perf/src/main_eval.cpp):
-#           quét mảng 1x1..9x9 x tần số theo ràng buộc, chọn WINNER, in dashboard + chi tiết layer của WINNER.
-# Dùng:   bash scripts/run_perf.sh [--format text|md|csv]
+#           quét mảng 1x1..9x9 x tần số theo ràng buộc, chọn WINNER, in dashboard + chi tiết layer + SUMMARY.
+# Dùng:   bash scripts/run_perf.sh [--format text|md|csv] [--freqs 25,50,100] [--lat-max MS]
+#                                  [--objective minpe|lat|fps|pwr|eeff|aeff|smart] ...   (--help: đủ tùy chọn)
 #   bash scripts/run_perf.sh                                 # in ra màn hình (text)
 #   bash scripts/run_perf.sh --format md  > build/perf_sweep.md
-#   bash scripts/run_perf.sh --format csv > build/perf_sweep.csv   # CSV: bảng quét đủ 243 ứng viên
+#   bash scripts/run_perf.sh --format csv > build/perf_sweep.csv   # CSV: bảng quét đủ ứng viên
 # Build:  include model/{c_ref/include, perf/include, ecg/generated, common/include};
 #         nguồn common/src/table_print.cpp, perf/src/{tile_planner, timing_model, analytical_model, main_eval}.cpp
 # Output: build/eval_perf.exe (đổi bằng biến OUT=..., compiler bằng CXX=...)

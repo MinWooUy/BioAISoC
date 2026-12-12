@@ -181,15 +181,116 @@ Một layer bị đánh dấu `fits_hw = false` nếu vi phạm bất kỳ đi�
 - **Peak GOPs:** `2.0 * (pe_rows * pe_cols) * clk_hz / 1e9`.
 - **Effective GOPs:** `2.0 * total_macs / (t_sec * 1e9)`.
 - **PE Utilization (%):** `100.0 * macs / (cycles * pe_rows * pe_cols)`.
-- **Diện tích ước lượng (`[Suy ra]` theo `CostTable`):**
-  - `est_lut = base_ctrl_lut + pes * lut_per_pe`
-  - `est_dsp = pes * dsp_per_pe`
-  - `est_bram_blocks = ceil((2 * ifmap_depth + 2 * wgt_depth + 4 * bias_depth) * 8 / 1024 / bram_kb_per_block)`
-- **Năng lượng & Công suất (`[Suy ra]` theo `CostTable`):**
-  - `e_dyn_pj = total_macs * e_mac_pj + tot_rd * e_sram_rd_pj_per_b + tot_wr * e_sram_wr_pj_per_b`
-  - `e_stat_uj = p_static_mw * latency_ms`
-  - `energy_uj = e_stat_uj + e_dyn_pj * 1e-6`
-  - `avg_power_mw = energy_uj / latency_ms`
+- **Dung lượng bank IFMAP (`[D]`, theo địa chỉ trong RTL):** mỗi layer đọc tensor vào ở một bank và ghi tensor ra sang bank kia (ping-pong), nên cả hai vùng phải ≤ `ifmap_depth` byte. RTL không báo lỗi khi tràn: địa chỉ ghi bị cắt bit và ghi đè dữ liệu.
+  - vào = `(out_len + Kw − 1) · cin`, vì bộ sinh địa chỉ đọc `t·cin + k` với `k < Kw·cin`. fc1 đọc 3 hàng do `L_GPACK` ghi: cùng công thức với `out_len = 3`, `Kw = 1`.
+  - ra = `(len_post + 2·pad_next) · cout` với `len_post = out_len/2` khi pool, 1 khi row-combine (`fmap_writer` ghi `(out_pos + pad)·cout + c`, vùng đệm ở hai đầu). fc2 ghi `4·cout + 1` (INT32 + argmax). Layer GAP không ghi.
+  - `check_layer_fit` trả `false` khi tràn. `run_perf` gắn thêm nhãn trượt `ifmap` và in dòng "IFMAP overflow".
+
+| Layer | Vào (B) | Ra (B) |
+|---|---:|---:|
+| conv0 | 366 | 2 944 |
+| conv1 | 2 944 | 2 944 |
+| conv2 | 2 944 | 3 008 |
+| conv3 | 3 008 | 0 |
+| fc1 | 204 | 32 |
+| fc2 | 32 | 17 |
+
+*Bảng 4a. Vùng cần trong bank IFMAP của mạng ECG. Đỉnh 3 008 / 4 096 B (73.4 %). Vùng ra của conv0..conv2 trùng số byte ghi đo được trong mô phỏng (mục 5.4). Nguồn: `eval_layer`.*
+
+- **Lưu lượng SRAM (`[V]`, khớp mô phỏng RTL, mục 5.4):** cộng theo từng nhóm ô `(count, K, ru, cu, n_out)` của `plan_layer`:
+  - đọc = `Σ count · (K·ru + K·cu + 4·cu)`: loader ifmap đọc K byte cho mỗi hàng PE dùng, loader weight đọc K byte cho mỗi cột, bias 32 bit cho mỗi cột.
+  - ghi = `Σ count · n_out` (trừ ô GAP: GAP cộng dồn vào thanh ghi, không ghi SRAM) + `2·pad_next·cout` (conv) + đóng gói GAP của fc1 `(gpack_rows − 1)·k_len + min(k_len, gap_channels)` + `4·cout` khi `F_OUT_INT32` + 1 byte khi `F_ARGMAX`.
+  - Không tính phần host nạp trọng số / input qua UART (ngoài thời gian suy luận).
+- **Diện tích (`[Q]`, fit từ Quartus, mục 5.3):**
+  - `est_lut = base_ctrl_lut + pes * lut_per_pe` (đơn vị: logic element của MAX 10)
+  - `est_dsp = base_dsp + pes * dsp_per_pe` (đơn vị: bộ nhân 9-bit)
+  - `est_bram_blocks` (`[Q]`, số M9K) đếm theo từng bộ nhớ của RTL, mỗi bộ nhớ chiếm số block nguyên (`B` = 1024 byte, tức M9K ở độ rộng 8 bit):
+    `2·⌈ifmap_depth/B⌉ + 2·⌈wgt_depth/B⌉ + ⌈4·bias_depth/B⌉ + (R + C)·⌈feeder_depth/B⌉ + bram_misc_blocks + bram_skew_per_row·max(0, R − 2)`
+- **Công suất & năng lượng (`[Q]`, fit từ Quartus Power Analyzer, mục 5.3):**
+  - `avg_power_mw = p_static_mw + p_io_mw + (p_dyn_base_mw + pes * p_dyn_per_pe_mw) * clk_hz / f_ref_hz`
+  - `energy_uj = avg_power_mw * latency_ms` (mW × ms = µJ)
+  - Công suất không phụ thuộc số MAC hay byte SRAM: Power Analyzer ở chế độ vectorless cho một con số cố định theo mạch, không theo workload.
+
+### 5.3. Hiệu chuẩn diện tích & công suất từ Quartus
+
+Số liệu lấy từ báo cáo Quartus Prime Lite 18.1 (10M50DAF484C7G) của 3 bản build đã chạy board, lưu trong repo seminar của nhóm (`docs/quartus/3x3/`, `docs/quartus/6x8/`, `rtl/cnn1d/output_files/` cho 7×7). Công suất là kết quả Power Analyzer ở chế độ vectorless (toggle mặc định 12.5 %, Quartus tự đánh giá độ tin cậy "Low").
+
+| Mảng | PE | LE | Bộ nhân 9-bit | Fmax Slow 85°C (MHz) | Core static (mW) | I/O (mW) | Core dynamic @50 MHz (mW) | Nguồn |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 3×3 | 9 | 18 683 | 8 | 55.42 | 90.45 | 8.76 | 110.97 | `fit/sta.summary`, ảnh Power Analyzer 27/11 |
+| 6×8 | 48 | 43 221 | 8 | 54.83 | 91.16 | 8.76 | 260.18 | `fit/sta/pow.summary` |
+| 7×7 | 49 | 41 353 | 8 | 50.21 | 91.03 | 8.76 | 232.38 | `fit.rpt`, `sta.rpt`, `pow.rpt` đầy đủ |
+
+*Bảng 5. Tài nguyên, fmax và công suất của 3 bản build. Nguồn: báo cáo Quartus 18.1 Lite.*
+
+Hệ số fit bình phương tối thiểu theo số PE:
+
+| Hệ số `CostTable` | Giá trị | Cách lấy | Sai số trên 3 bản build |
+|---|---:|---|---:|
+| `base_ctrl_lut` / `lut_per_pe` | 13 347 / 596.4 LE | fit `LE = a + b·PE` | ≤ 2.9 % |
+| `base_dsp` / `dsp_per_pe` | 8 / 0 | không đổi ở cả 3 bản; bộ nhân PE (Wallace / Baugh-Wooley) làm bằng logic | 0 |
+| `p_static_mw` / `p_io_mw` | 90.9 / 8.76 mW | trung bình 3 bản | ≤ 0.5 % |
+| `p_dyn_base_mw` / `p_dyn_per_pe_mw` | 80.7 / 3.41 mW | fit `P_dyn = a + b·PE` tại 50 MHz | ≤ 6.6 % |
+
+*Bảng 6. Hệ số diện tích và công suất trong `main_eval.cpp`. Nguồn: fit từ Bảng 5.*
+
+| Mảng | LE model | LE Quartus | Sai số | Power model (mW) | Power Quartus (mW) | Sai số |
+|---|---:|---:|---:|---:|---:|---:|
+| 3×3 | 18 715 | 18 683 | +0.2 % | 211.1 | 210.19 | +0.4 % |
+| 6×8 | 41 974 | 43 221 | −2.9 % | 344.0 | 360.10 | −4.5 % |
+| 7×7 | 42 571 | 41 353 | +2.9 % | 347.5 | 332.17 | +4.6 % |
+
+*Bảng 7. Model sau hiệu chuẩn so với Quartus. Nguồn: `run_perf --format csv` và Bảng 5.*
+
+**Số block M9K.** Bảng *Fitter RAM Summary* của bản 7×7 liệt kê 27 bộ nhớ, tổng 63 M9K:
+
+| Bộ nhớ RTL | Kích thước | Số lượng | M9K | Phụ thuộc |
+|---|---|---:|---:|---|
+| `u_ifmap_mem` bank 0/1 | 4096 × 8 | 2 | 8 | `ifmap_depth` |
+| `u_wgt_mem` bank 0/1 | 16384 × 8 | 2 | 32 | `wgt_depth` |
+| `bias_mem` | 256 × 32 | 1 | 1 | `bias_depth` |
+| `preshift_mem`, `shift_mem` ×2 | 64 × 8 | 3 | 3 | cố định |
+| FIFO lane `ifmap_feeder` | 1024 × 8 | R = 7 | 7 | R, `feeder_depth` |
+| FIFO lane `weight_feeder` | 1024 × 8 | C = 7 | 7 | C, `feeder_depth` |
+| Trễ skew lane ifmap 2..6 (`altshift_taps`) | 2–5 × 6–22 bit | R − 2 = 5 | 5 | R |
+| **Tổng** | | 27 | **63** | |
+
+*Bảng 8. Phân bổ M9K của bản 7×7. Nguồn: `cnn1d.fit.rpt`, mục Fitter RAM Summary.*
+
+- Mỗi bộ nhớ chiếm ít nhất 1 M9K dù rất nhỏ (thanh ghi trễ skew chỉ 6–132 bit vẫn tốn nguyên 1 block).
+- Bản 3×3 chỉ có memory bits trong summary: 386 560 bit = 9 728 (bias + RAM nhỏ) + 327 680 (bank) + 6 × 8 192 (FIFO), tức 50 M9K và không có thanh ghi trễ nào bị đưa vào M9K. Model cho 51 (+1), vì luôn tính R − 2 block trễ skew. Việc Quartus có đưa thanh ghi trễ vào M9K hay không là heuristic của bước tổng hợp, nên model chọn trường hợp nhiều hơn.
+- Bản 6×8 không còn bảng RAM: model cho 62 M9K, chưa đối chiếu được.
+- Trong khoảng 1×1..9×9, số M9K từ 46 đến 69, luôn dưới 182 của 10M50, nên BRAM không phải ràng buộc chặn.
+
+Lưu ý khi dùng:
+- Theo bảng phân bổ theo khối của bản 7×7, riêng `pe_array` chiếm 16 197 LE (khoảng 331 LE/PE) và 69 mW. Phần còn lại của hệ số 596.4 LE/PE là logic tăng theo kích thước mảng nằm ngoài PE (partial-sum manager, scan mux, feeder).
+- 6×8 (48 PE) tốn nhiều LE hơn 7×7 (49 PE), nên LE còn phụ thuộc riêng vào số hàng/cột. Cần thêm bản build để fit dạng `a + b·PE + c·R + d·C`.
+- Công suất vectorless giả định mọi nút đảo 12.5 % suốt thời gian chạy. Mạch đang LOAD-BOUND (PE nghỉ khoảng 80 % chu kỳ) nên phần động nhiều khả năng bị ước lượng cao. Muốn chính xác hơn cần cho Power Analyzer đọc VCD/SAF từ mô phỏng gate-level.
+- Fmax 50.21–55.42 MHz, nên các tần số trên khoảng 50 MHz không dùng được; `run_perf` mặc định chặn ở `--fmax 50.21`.
+
+### 5.4. Kiểm chứng lưu lượng SRAM bằng mô phỏng RTL
+
+Bản sao của `tb_tile_timing` (conv0..conv3) và `tb_fc_layers` (fc1, fc2) được thêm bộ đếm chỉ đọc tín hiệu, không sửa RTL: số chu kỳ có `ifmap_ld_rd_en`, `wgt_sram_rd_en`, `o_bias_rd_en` (đọc) và `wr_en_w`, `pad_wr_en`, `pack_wr_en`, `i32_wr_en`, `pred_wr_en` (ghi vào SRAM ifmap). Chạy bằng Icarus Verilog; mọi lần chạy đều `ALL TESTS PASSED` (output khớp golden).
+
+| Layer | Mảng | Đọc (model) | Đọc (mô phỏng) | Ghi (model) | Ghi (mô phỏng) |
+|---|---|---:|---:|---:|---:|
+| conv0 | 3×3 | 46 800 | 46 800 | 2 944 | 2 944 |
+| conv0 | 4×8 | 20 880 | 20 880 | 2 944 | 2 944 |
+| conv0 | 7×7 | 18 120 | 18 120 | 2 944 | 2 944 |
+| conv1 | 7×7 | 152 640 | 152 640 | 2 944 | 2 944 |
+| conv2 | 7×7 | 182 400 | 182 400 | 3 008 | 3 008 |
+| conv3 | 7×7 | 174 208 | 174 208 | 0 | 0 |
+| fc1 | 3×3 | 4 548 | 4 548 | 232 | 232 |
+| fc1 | 4×8 | 3 120 | 3 120 | 232 | 232 |
+| fc1 | 7×7 | 3 324 | 3 324 | 232 | 232 |
+| fc2 | 3×3 | 208 | 208 | 17 | 17 |
+| fc2 | 4×8 | 176 | 176 | 17 | 17 |
+| fc2 | 7×7 | 176 | 176 | 17 | 17 |
+
+*Bảng 9. Byte đọc / ghi SRAM mỗi lần suy luận, model so với bộ đếm trong mô phỏng RTL. Nguồn: `run_perf` (`eval_layer`) và log mô phỏng ngày 2026-12-12; fc1, fc2 lặp 4 nhịp cho cùng kết quả.*
+
+- Số byte ghi của conv0..conv2 (2 944 / 2 944 / 3 008) cũng trùng số byte mà testbench gốc so với golden (output đã đệm).
+- Công thức cũ (`out_len·cin·col_tiles + cout·k_len·row_tiles`) bỏ sót việc loader đọc lại cả cửa sổ K = Kw·Cin cho mỗi vị trí output, nên thấp hơn thực tế: 6×5 cũ 374.1 KB, mới 621.2 KB mỗi lần suy luận.
 
 ---
 
@@ -216,7 +317,21 @@ Một layer bị đánh dấu `fits_hw = false` nếu vi phạm bất kỳ đi�
 
 | Tùy chọn | Mặc định | Chức năng |
 |---|---|---|
-| `--format text\|md\|csv` | `text` | Định dạng xuất bảng. Ở `text`/`md` in bảng chi tiết mảng `4×8 @ 50 MHz` + bảng sweep `1×1..9×9`; ở `csv` chỉ xuất bảng sweep `1×1..9×9`. |
+| `--format text\|md\|csv` | `text` | Ở `text`/`md` in 4 phần: `[1] HARDWARE DECISION` (quét mảng `1×1..9×9` × tần số theo ràng buộc, chỉ in cấu hình đạt; bảng OPTIONS theo 7 mục tiêu; WINNER), `[2] METRIC DASHBOARD` và `[3] PER-LAYER DETAIL` của WINNER, `[4] SUMMARY` (kết luận, mức tin cậy, lệnh chạy lại). Ở `csv` chỉ xuất bảng quét đủ ứng viên, cột `check` ghi `PASS` hoặc lý do trượt. |
+| `--freqs F1,F2,...` | `50` | Danh sách tần số (MHz) để quét, tối đa 8. Mặc định chỉ 50 MHz vì đó là tần số duy nhất đã chạy trên board. |
+| `--lat-max MS` | `10` | Latency tối đa mỗi lần suy luận. |
+| `--fps-min N` | `0` | Throughput tối thiểu (inf/s). |
+| `--pwr-max MW` | `1000` | Công suất tối đa (mW), dùng số `[Q]`. |
+| `--lut-max N` | `44784` | Số logic element tối đa, mặc định 90 % của 49 760 LE (10M50) để chừa chỗ route. Dùng số `[Q]`. |
+| `--dsp-max N` | `288` | Số bộ nhân 9-bit tối đa của 10M50. |
+| `--bram-max N` | `182` | Số block M9K tối đa của 10M50. |
+| `--ifmap-depth N` | `4096` | Byte mỗi bank IFMAP (1..65535). Đổi cả số M9K; nhỏ hơn đỉnh của mạng thì mọi cấu hình trượt `ifmap`. |
+| `--fmax MHZ` | `50.21` | Tần số tối đa; mặc định là fmax nhỏ nhất trong 3 bản build (7×7). Ứng viên vượt bị đánh dấu `fmax`. |
+| `--objective KEY` | `minpe` | Mục tiêu chọn WINNER: `minpe` (đạt ràng buộc với ít PE nhất), `lat`, `fps`, `pwr`, `eeff`, `aeff`, `smart` (đạt latency, công suất nhỏ nhất). |
+
+Mục tiêu mặc định `minpe` chỉ dựa trên số đã kiểm chứng: số PE là số đếm, latency khớp RTL/board. Các mục tiêu `pwr`, `eeff`, `aeff`, `smart` xếp hạng theo ước lượng `[Q]` (LE, công suất); bảng OPTIONS đánh dấu chúng bằng `(*)` và phần SUMMARY ghi chú khi chọn chúng. SUMMARY cũng báo khi WINNER là mảng chưa đo (ngoại suy công thức) hoặc tần số khác 50 MHz (chưa chạy trên board).
+
+Cột `Src` của dashboard: `[V]` khớp RTL/board từng chu kỳ, `[D]` suy ra từ `[V]`, `[Q]` fit từ báo cáo Quartus của 3 bản build (mục 5.3), `[A]` mô hình phân tích chưa hiệu chuẩn, `[S]` spec.
 
 ---
 
@@ -229,8 +344,11 @@ Người dùng cần nắm rõ 4 giới hạn kỹ thuật sau khi dùng số li
    - `layer_cycles` không cộng phần đệm `2 · pad_next · cout` cho FC. RTL có đường `L_GSWAP → L_PAD`, nhưng W1 có `pad_next = 0` ở cả fc1 và fc2 nên chưa đo được trường hợp này.
 2. **Kiểm tra an toàn khi `lp->n_shapes == 0` (`timing_model.cpp:42-43`):**
    - Hiện `layer_cycles` đọc `lp->shapes[0].kind` trước khi kiểm tra `lp->n_shapes > 0`; dù `shapes[4]` đã zero-init trong `plan_layer`, nên đảo thứ tự kiểm tra để chặt chẽ hơn.
-3. **Ước lượng truy cập SRAM & kiểm tra fit IFMap còn giản lược (`analytical_model.cpp:11-41, 74-79`):**
-   - `sram_rd_bytes` hiện dùng `in_bytes = out_len * cin` (chưa phản ánh việc loader đọc lặp cửa sổ trượt theo `Kw`).
-   - `check_layer_fit` chưa kiểm tra tràn dung lượng `ifmap_depth` (cần bổ sung cho các mạng có `out_len * cin` lớn).
-4. **Hệ số diện tích & công suất trong `main_eval.cpp` mới là ước lượng tạm (`[Suy ra]`):**
-   - Các hằng số trong `CostTable` (`1800 LUT`, `120 LUT/PE`, `80 mW` tĩnh, `1.5 pJ/MAC`, `5/6 pJ/B` SRAM) hiện là giá trị placeholder mức FPGA, **chưa** được hiệu chuẩn từ Quartus synthesis / Power Analyzer hay ASIC synthesis. Khi báo cáo, chỉ dùng số **chu kỳ / latency** làm số đã kiểm chứng; số LUT/Energy/Power cần ghi rõ là ước lượng mô hình cho tới khi hoàn thành hiệu chuẩn ở các mốc tiếp theo.
+3. **Bộ nhớ:**
+   - `check_layer_fit` đã kiểm tra tràn bank IFMAP (mục 5.2). Công thức theo địa chỉ RTL; chưa có testbench cố ý cho tràn để xem RTL ghi đè.
+   - Lưu lượng SRAM đã khớp mô phỏng RTL (mục 5.4); chưa tính phần host nạp dữ liệu qua UART.
+4. **Diện tích & công suất mới hiệu chuẩn từ 3 bản build (`[Q]`, mục 5.3):**
+   - LE lệch tối đa 2.9 %, công suất tối đa 6.6 % so với Quartus. Các mảng khác 3×3, 6×8, 7×7 là ngoại suy tuyến tính theo số PE.
+   - Công suất là số vectorless độ tin cậy "Low", chưa phải số đo trên board hay từ toggle mô phỏng.
+   - Số M9K khớp 7×7 (63), lệch +1 ở 3×3, chưa đối chiếu được ở 6×8.
+   - Lưu lượng SRAM vẫn là ước lượng `[A]`.

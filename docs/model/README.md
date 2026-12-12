@@ -37,7 +37,7 @@ Luồng dữ liệu của nhánh 2:
 | `model/perf/include/timing_model.h`<br>`model/perf/src/timing_model.cpp` | Tính chu kỳ theo pha (8 pha, thêm `xs` cho FC; `tile_phase`, `layer_cycles`) theo `TimingProfile` | Profile mặc định: `PROFILE_RTL_V1`. Xem [`perf_model.md`](perf_model.md). |
 | `model/perf/include/ppa_types.h`<br>`model/perf/include/estimator.h` | Khai báo `CostTable`, `LayerMetrics`, `TotalPPA` và API `eval_layer` / `eval_model` | Cầu nối chung cho cả `run_timing` và `main_eval`. |
 | `model/perf/src/analytical_model.cpp` | Cài đặt `check_layer_fit`, `eval_layer`, `eval_model` (dùng `tile_planner` + `timing_model`) | Ước lượng thêm băng thông SRAM, LUT/DSP/BRAM, năng lượng và công suất. |
-| `model/perf/src/main_eval.cpp` | CLI quét DSE mảng PE từ `1×1` đến `9×9` và in chi tiết mảng cơ sở `4×8 @ 50 MHz` | Gọi qua `scripts/run_perf.sh`. |
+| `model/perf/src/main_eval.cpp` | CLI chọn cấu hình: quét mảng `1×1..9×9` × tần số theo ràng buộc, chọn WINNER theo mục tiêu, in dashboard, chi tiết từng layer của WINNER và phần SUMMARY | Gọi qua `scripts/run_perf.sh`. |
 | `model/perf/include/hw_presets.h` | File trống dự trữ cho các cấu hình phần cứng mẫu | Chưa dùng. |
 | `model/test/run_timing.cpp` | Công cụ CLI kiểm định timing, tách 9 pha, thử giả định RTL (`--bpc`, `--overlap`, `--set`) | Gọi qua `scripts/run_timing.sh`. |
 | `model/test/test_tile_planner.cpp` | Unit test kiểm tra số lượng ô của 6 layer ECG trên 5 mảng PE (`7×7`, `6×8`, `3×3`, `4×4`, `8×4`) | Biên dịch trực tiếp bằng `g++`. |
@@ -72,10 +72,14 @@ bash scripts/run_timing.sh --sweep --array 3x3,7x7 --format csv > build/sweep.cs
 ### 3.2. Chạy quét DSE toàn diện (`run_perf`)
 
 ```bash
-# In chi tiết 4x8 + bảng quét 1x1..9x9 dạng TEXT
+# [1] quyết định cấu hình, [2] dashboard, [3] chi tiết layer của WINNER, [4] SUMMARY (TEXT)
+# Mặc định: 50 MHz, latency <= 10 ms, mục tiêu minpe (ít PE nhất)
 bash scripts/run_perf.sh
 
-# Xuất dạng Markdown hoặc CSV (CSV chỉ xuất bảng sweep để dễ đưa vào Python/Excel)
+# Đổi ràng buộc / tần số / mục tiêu (xem --help)
+bash scripts/run_perf.sh --lat-max 8 --freqs 25,50,100 --objective lat
+
+# Xuất dạng Markdown hoặc CSV (CSV chỉ xuất bảng quét đủ ứng viên để đưa vào Python/Excel)
 bash scripts/run_perf.sh --format md  > build/perf_sweep.md
 bash scripts/run_perf.sh --format csv > build/perf_sweep.csv
 ```
