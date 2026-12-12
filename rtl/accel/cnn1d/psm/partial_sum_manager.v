@@ -137,7 +137,7 @@ module partial_sum_manager #(
 	// ...
 	// cycle cuối: col = 0
 	
-	integer r, base;
+	integer r, c;
 	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
@@ -164,10 +164,12 @@ module partial_sum_manager #(
 			// Capture
 			else if(drain_fire) begin
 				// Tất cả active row capture song song
+				// Dùng chỉ số hằng (r, c) và so sánh cột: nếu ghi bằng chỉ số biến, bộ tổng hợp
+				// coi cột có thể tràn sang hàng khác và thêm mux thừa.
 				for(r = 0; r < ARRAY_ROWS; r = r + 1) begin
-					if(r < active_rows_q) begin
-						base = (r*ARRAY_COLS + (active_cols_q - 1'b1 - cap_cnt)) * ACC_W;
-						o_tile[base +: ACC_W] <= scan_pe[r*ACC_W +: ACC_W];
+					for(c = 0; c < ARRAY_COLS; c = c + 1) begin
+						if((r < active_rows_q) && (o_drain_idx == c))
+							o_tile[(r*ARRAY_COLS + c)*ACC_W +: ACC_W] <= scan_pe[r*ACC_W +: ACC_W];
 					end
 				end
 				
