@@ -33,6 +33,14 @@ module tb_conv1d_addr_gen;
 
     integer errors;
 
+    // Cửa sổ chia đoạn (dilation) ngẫu nhiên, mỗi lần đọc 1 / 4 / 8 phần tử
+    reg split_go = 1'b0;
+    wire [2:0] split_done;
+    wire [31:0] split_err_1, split_err_4, split_err_8;
+    agu_split_check #(.RD_BYTES(1)) u_split_1(.i_go(split_go), .o_done(split_done[0]), .o_errors(split_err_1));
+    agu_split_check #(.RD_BYTES(4)) u_split_4(.i_go(split_go), .o_done(split_done[1]), .o_errors(split_err_4));
+    agu_split_check #(.RD_BYTES(8)) u_split_8(.i_go(split_go), .o_done(split_done[2]), .o_errors(split_err_8));
+
 
     // =====================================================
     // DUT
@@ -52,6 +60,8 @@ module tb_conv1d_addr_gen;
         .i_k_len(i_k_len),
         .i_window_step(i_window_step),
         .i_num_windows(i_num_windows),
+        .i_row_len(16'd0),
+        .i_row_skip(16'd0),
 
         .o_addr(o_addr),
         .o_valid(o_valid),
@@ -473,6 +483,10 @@ module tb_conv1d_addr_gen;
         $display("======================================");
 
 
+        split_go = 1'b1;
+        wait(&split_done);
+        errors = errors + split_err_1 + split_err_4 + split_err_8;
+
         if(errors == 0)
             $display(" RESULT : ALL TESTS PASSED");
         else
@@ -499,7 +513,7 @@ module tb_conv1d_addr_gen;
 
     initial begin
 
-        #50000;
+        #100000000;
 
         $display(
             "[TIMEOUT] conv1d_agu timeout"
@@ -510,4 +524,60 @@ module tb_conv1d_addr_gen;
     end
 
 
+endmodule
+
+
+// Phần tử j của đoạn r trong window w phải được đọc ở base + w*step + r*(row_len + row_skip) + j,
+// đúng thứ tự, không thiếu không thừa; lần đọc không vượt quá cuối đoạn.
+module agu_split_check #(parameter RD_BYTES = 1)(
+    input wire i_go,
+    output reg o_done,
+    output reg [31:0] o_errors
+);
+    reg clk = 0, reset = 1, start = 0, adv = 0;
+    always #5 clk = ~clk;
+    reg [15:0] base = 0, k_len = 0, step = 0, nwin = 0, row_len = 0, row_skip = 0;
+    wire [15:0] addr;
+    wire valid, k_last;
+    conv1d_address_generating #(.RD_BYTES(RD_BYTES)) dut(
+        .i_clk(clk), .i_reset(reset), .i_start(start), .i_advance(adv),
+        .i_base_addr(base), .i_k_len(k_len), .i_window_step(step), .i_num_windows(nwin),
+        .i_row_len(row_len), .i_row_skip(row_skip),
+        .o_addr(addr), .o_valid(valid), .o_k_last(k_last),
+        .o_k_first(), .o_window_first(), .o_window_last(), .o_busy(), .o_done()
+    );
+    integer t, w, r, j, rows, len, skip, seed, reads;
+    initial begin
+        o_done = 0; o_errors = 0; seed = 7; reads = 0;
+        wait(i_go);
+        repeat (3) @(negedge clk);
+        reset = 0;
+        for (t = 0; t < 1000; t = t + 1) begin
+            rows = 1 + $unsigned($random(seed)) % 9;
+            len  = 1 + $unsigned($random(seed)) % 64;                      // Cin
+            skip = ($unsigned($random(seed)) % 8) * len;                   // (d-1)*Cin, d = 1..8
+            nwin = 1 + $unsigned($random(seed)) % 8;
+            base = $unsigned($random(seed)) % 4096;
+            k_len = rows*len; step = (1 + $unsigned($random(seed)) % 4)*len;
+            row_skip = skip; row_len = skip ? len : 0;
+            if (skip == 0) begin len = rows*len; rows = 1; end             // liền nhau: cả window là một đoạn
+            @(negedge clk); start = 1;
+            @(negedge clk); start = 0;
+            for (w = 0; w < nwin; w = w + 1)
+                for (r = 0; r < rows; r = r + 1)
+                    for (j = 0; j < len; j = j + RD_BYTES) begin
+                        while ($unsigned($random(seed)) % 4 == 0) @(negedge clk);   // SRAM bận
+                        reads = reads + 1;
+                        if (!valid || addr !== ((base + w*step + r*(len + skip) + j) & 16'hFFFF) ||
+                            k_last !== (r == rows-1 && j + RD_BYTES >= len)) begin
+                            o_errors = o_errors + 1;
+                            if (o_errors < 5) $display("[FAIL] RD_BYTES=%0d t=%0d w=%0d r=%0d j=%0d addr=%0d", RD_BYTES, t, w, r, j, addr);
+                        end
+                        adv = 1; @(negedge clk); adv = 0;
+                    end
+            if (valid) begin o_errors = o_errors + 1; $display("[FAIL] RD_BYTES=%0d t=%0d: AGU con chay", RD_BYTES, t); end
+        end
+        if (o_errors == 0) $display("[PASS] RD_BYTES=%0d: 1000 cau hinh chia doan, %0d lan doc", RD_BYTES, reads);
+        o_done = 1;
+    end
 endmodule

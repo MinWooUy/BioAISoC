@@ -6,6 +6,7 @@ module conv1d_ifmap_feeder_top #(
 	parameter ARRAY_ROWS = 3,
 	parameter ROW_W = (ARRAY_ROWS <= 1) ? 1 : $clog2(ARRAY_ROWS + 1),
 	parameter DEPTH = 16,
+	parameter RD_BYTES = 1, // số phần tử mỗi lần đọc SRAM
 	parameter K_W = 16
 )(
 	input wire i_clk,
@@ -16,6 +17,8 @@ module conv1d_ifmap_feeder_top #(
 	input wire [ADDR_W-1:0] i_base_addr,
 	input wire [CFG_W-1:0] i_k_len,
 	input wire [ADDR_W-1:0] i_window_step,
+	input wire [CFG_W-1:0] i_row_len,     // xem conv1d_address_generating
+	input wire [ADDR_W-1:0] i_row_skip,
 	input wire [ROW_W-1:0] i_active_rows,
 	
 	output wire o_load_busy,
@@ -24,7 +27,7 @@ module conv1d_ifmap_feeder_top #(
 	// SRAM read interface
 	output wire o_sram_rd_en,
 	output wire [ADDR_W-1:0] o_sram_rd_addr,
-	input wire signed [DATA_W-1:0] i_sram_rd_data,
+	input wire signed [RD_BYTES*DATA_W-1:0] i_sram_rd_data,
 	input wire i_sram_rd_valid,
 	
 	// Feed control
@@ -47,7 +50,7 @@ module conv1d_ifmap_feeder_top #(
 
 	// Loader -> IFMAP feeder FIFO
 	wire [ARRAY_ROWS-1:0] loader_wr_en;
-	wire signed [ARRAY_ROWS*DATA_W-1:0] loader_wr_data;
+	wire signed [ARRAY_ROWS*RD_BYTES*DATA_W-1:0] loader_wr_data;
 	
 	// Feeder status
 	wire [ARRAY_ROWS-1:0] feeder_mem_full;
@@ -59,7 +62,8 @@ module conv1d_ifmap_feeder_top #(
 	
 	// CONV1D IFMAP LOADER
 	conv1d_ifmap_loader #(
-		.DATA_W(DATA_W),
+		.DATA_W(RD_BYTES*DATA_W),
+		.RD_BYTES(RD_BYTES),
 		.ADDR_W(ADDR_W),
 		.CFG_W(CFG_W),
 		.ARRAY_ROWS(ARRAY_ROWS),
@@ -73,6 +77,7 @@ module conv1d_ifmap_feeder_top #(
 		.i_base_addr(i_base_addr),
 		.i_k_len(i_k_len),
 		.i_window_step(i_window_step),
+		.i_row_len(i_row_len), .i_row_skip(i_row_skip),
 		.i_active_rows(i_active_rows),
 		
 		.i_lane_full(feeder_mem_full),
@@ -95,6 +100,8 @@ module conv1d_ifmap_feeder_top #(
 	// Generic IFMAP feeder
 	ifmap_feeder #(
 		.DATA_W(DATA_W),
+		.ADDR_W(ADDR_W),
+		.RD_BYTES(RD_BYTES),
 		.DEPTH(DEPTH),
 		.K_W(K_W),
 		.ARRAY_ROWS(ARRAY_ROWS),
@@ -110,6 +117,7 @@ module conv1d_ifmap_feeder_top #(
 		// Tile / feed control
 		.i_start_tile(i_feed_start),
 		.i_k_len(feeder_k_len),
+		.i_row_len(i_row_len), .i_row_skip(i_row_skip),
 		.i_active_rows(i_active_rows),
 		.i_feed_step(i_feed_step),
 		

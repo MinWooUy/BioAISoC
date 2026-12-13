@@ -13,8 +13,16 @@ module cnn_compute_core #(
 	
 	// Điều khiển và cấu hình
 	input wire i_start,
+	// Kích thước của tile vào mảng trước nhất, conv1d_tile_top giữ ổn định tới o_drain_start
 	input wire [ROW_W-1:0] i_active_rows,
 	input wire [COL_W-1:0] i_active_cols,
+	
+	// Chạy liên tiếp (conv), xem cnn_control_fsm
+	input wire i_stream,
+	input wire i_issue,
+	input wire i_more,
+	input wire i_drain_free,
+	output wire o_drain_start,
 	
 	// IFMAP stream đã được skew từ IFMAP feeder
 	input wire [ARRAY_ROWS*DATA_W-1:0] i_ifm_data,
@@ -55,31 +63,10 @@ module cnn_compute_core #(
 );
 
 	// ---------
-	// Latch tile config
-	// ---------
-	reg [ROW_W-1:0] active_rows_q;
-	reg [COL_W-1:0] active_cols_q;
-	
-	always @(posedge i_clk or posedge i_reset) begin
-		if(i_reset) begin
-			active_rows_q <= {ROW_W{1'b0}};
-			active_cols_q <= {COL_W{1'b0}};
-		end else begin
-			// Freeze config tại lúc nhận start
-			if(i_start && !o_busy && !o_done) begin
-				active_rows_q <= i_active_rows;
-				active_cols_q <= i_active_cols;
-			end
-		end
-	end
-	
-	// ---------
 	// Controller signal
 	// ---------
 	wire feeder_start;
-	wire scan_en;
 	wire psm_clr;
-	wire psm_capture_en;
 	wire sa_tile_done;
 	wire psm_capture_done;
 	wire drain_shift;
@@ -102,11 +89,15 @@ module cnn_compute_core #(
 		.i_psm_capture_done(psm_capture_done),
 		.i_preload_done(preload_done),
 
+		.i_stream(i_stream),
+		.i_issue(i_issue),
+		.i_more(i_more),
+		.i_drain_free(i_drain_free),
+		.o_drain_start(o_drain_start),
+
 		.o_preload_start(preload_start),
 		.o_feeder_start(feeder_start),
-		.o_scan_en(scan_en),
 		.o_psm_clr(psm_clr),
-		.o_psm_capture_en(psm_capture_en),
 		
 		.busy(o_busy),
 		.done(o_done),
@@ -132,6 +123,7 @@ module cnn_compute_core #(
 		
 		.i_clear_acc(1'b0),
 		.i_scan_en(drain_shift | preload_shift),
+		.i_init_en(!i_stream),
 		.i_preload(preload_vec),
 		
 		// IFMAP stream
@@ -168,8 +160,8 @@ module cnn_compute_core #(
 	always @(*) begin
 		sa_tile_done_sel = 1'b0;
 		
-		if((active_rows_q != {ROW_W{1'b0}}) && (active_rows_q <= ARRAY_ROWS) && (active_cols_q != {COL_W{1'b0}}) && (active_cols_q <= ARRAY_COLS)) begin
-			sa_tile_done_sel = sa_capture_done[((active_rows_q - 1'b1)*ARRAY_COLS) + (active_cols_q - 1'b1)];
+		if((i_active_rows != {ROW_W{1'b0}}) && (i_active_rows <= ARRAY_ROWS) && (i_active_cols != {COL_W{1'b0}}) && (i_active_cols <= ARRAY_COLS)) begin
+			sa_tile_done_sel = sa_capture_done[((i_active_rows - 1'b1)*ARRAY_COLS) + (i_active_cols - 1'b1)];
 		end
 	end
 	
@@ -189,10 +181,11 @@ module cnn_compute_core #(
 		.i_reset(i_reset),
 		
 		.i_clr(psm_clr),
-		.i_capture_en(psm_capture_en),
+		.i_drain_start(o_drain_start),
+		.i_add_bias(i_stream && i_preload_mode),
 		
-		.i_active_rows(active_rows_q),
-		.i_active_cols(active_cols_q),
+		.i_active_rows(i_active_rows),
+		.i_active_cols(i_active_cols),
 		
 		.i_scan_taps(sa_scan_taps),
 		.i_drain_ready(i_drain_ready),

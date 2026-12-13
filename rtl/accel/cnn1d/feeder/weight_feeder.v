@@ -2,6 +2,7 @@
 module weight_feeder #(
 	parameter DATA_W = 8,
 	parameter DEPTH = 16,
+	parameter RD_BYTES = 1, // số phần tử mỗi từ FIFO, lũy thừa của 2
 	parameter K_W = 16,
 	parameter ARRAY_COLS = 3,
 	parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS + 1)
@@ -14,7 +15,7 @@ module weight_feeder #(
 	
 	// preload FIFO
 	input wire [ARRAY_COLS-1:0] i_wr_en,
-	input wire [ARRAY_COLS*DATA_W-1:0] i_wr_data,
+	input wire [ARRAY_COLS*RD_BYTES*DATA_W-1:0] i_wr_data,
 	
 	// control
 	input wire i_start_tile,
@@ -41,16 +42,19 @@ module weight_feeder #(
 	//
 	// 1 bộ dùng chung cho các lane
 	reg [K_W-1:0] k_cnt, k_len_q;
+	reg [COL_W-1:0] active_cols_q;   // chốt lúc start: i_active_cols có thể đã sang tile sau
 	reg busy_q;
 	reg done_q;
 	
+	// Chỉ lấy từ mới ở FIFO khi k chia hết cho RD_BYTES; giữa từ thì không cần chờ FIFO
+	wire new_word = (k_cnt % RD_BYTES) == 0;
 	reg all_ready;
 	integer c;
 	always @(*)begin
 		all_ready = 1'b1;
 		for(c = 0; c < ARRAY_COLS; c = c + 1) begin
-			if(c < i_active_cols) begin
-				if(o_mem_empty[c]) all_ready = 1'b0;
+			if(c < active_cols_q) begin
+				if(new_word && o_mem_empty[c]) all_ready = 1'b0;
 			end
 		end
 	end
@@ -72,6 +76,7 @@ module weight_feeder #(
 			done_q <= 1'b0;
 			k_cnt <= {K_W{1'b0}};
 			k_len_q <= {K_W{1'b0}};
+			active_cols_q <= {COL_W{1'b0}};
 		end else begin
 			// done chỉ pulse 1 lần
 			done_q <= 1'b0;
@@ -81,6 +86,7 @@ module weight_feeder #(
 				busy_q <= 1'b1;
 				k_cnt <= {K_W{1'b0}};
 				k_len_q <= i_k_len;
+				active_cols_q <= i_active_cols;
 			end
 			
 			// Chỉ tăng k khi tất cả FIFO thực sự đọc
@@ -106,7 +112,7 @@ module weight_feeder #(
 	genvar j;
 	generate
 		for(j = 0; j < ARRAY_COLS; j = j + 1) begin : GEN_LANE_RD
-			assign lane_rd_en[j] = rd_fire_all && (j < i_active_cols);
+			assign lane_rd_en[j] = rd_fire_all && (j < active_cols_q);
 		end
 	endgenerate
 	
@@ -115,14 +121,15 @@ module weight_feeder #(
 	generate 
 		for(i = 0; i < ARRAY_COLS; i=i+1) begin: g_lane
 			feed_lane#(
-				.DATA_W(DATA_W), .DEPTH(DEPTH), .LANE_N(i)
+				.DATA_W(DATA_W), .RD_BYTES(RD_BYTES), .DEPTH(DEPTH), .LANE_N(i)
 			) u_lane(
 				.clk(i_clk), .reset(i_reset),
 				
+				.i_new_word(new_word),
 				.i_first(first_raw), .i_last(last_raw),
 				
 				.wr_en(i_wr_en[i]), .rd_en(lane_rd_en[i]),
-				.wr_data(i_wr_data[i*DATA_W +: DATA_W]),
+				.wr_data(i_wr_data[i*RD_BYTES*DATA_W +: RD_BYTES*DATA_W]),
 				
 				.mem_empty(o_mem_empty[i]), .mem_full(o_mem_full[i]),
 				

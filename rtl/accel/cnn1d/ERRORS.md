@@ -1,38 +1,19 @@
-# Loi da biet va viec can tich hop
+# Lỗi đã biết và việc cần tích hợp
 
-File nay ghi lai cac van de tim thay khi them pipeline cau hinh va du lieu.
-No tach rieng khoi README giao thuc de nguoi sau co the dong tung muc ma
-khong phai sua lai mo ta thiet ke.
+Cập nhật 2026-12-13, đối chiếu với RTL trong repo.
 
-## Dang mo
+## Đang mở
 
-1. `cnn_pipeline_controller.v` va `layer_config_ram.v` hien la cac khoi dieu
-   phoi doc lap. Chung da duoc them vao `filelist.f` va co testbench rieng,
-   nhung chua noi vao `layer_core.v` hay bo giai ma lenh UART. Cac ma CMD da
-   danh rieng cho buoc tiep theo: `0x11 CONFIG_ALL`, `0x12 LOAD_COMMIT`,
-   `0x13 RUN_ALL`, `0x14 GET_RESULT`; can viet payload decoder va noi FSM.
-2. Duong UART/controller hien van la stop-and-wait: moi request duoc ACK rieng
-   va chua co FIFO request. Khong gui burst frame truoc khi FSM nhan va co che
-   commit/xu ly loi duoc cai dat va kiem thu.
-3. Kha nang giu toan bo weight van bi gioi han boi `WGT_MEM_DEPTH=16384`.
-   Bon tensor Conv can tong cong 21.104 byte. Hoac nap weight theo tung layer,
-   hoac them weight memory lon/rieng truoc khi ket luan da nap model mot lan.
-4. Cac thay doi UART hien dat baud mac dinh 921600 trong top-level va host.
-   Chua kiem tra van hanh UART 921600 tren board that; can tach rieng viec
-   kiem thu baud khoi viec kiem thu tinh dung dan cua pipeline.
+1. **Chạy nối tiếp nhiều lớp chưa nối vào top.** `top/cnn_pipeline_controller.v` và `mem/layer_config_ram.v` đã có
+   testbench riêng nhưng chưa nối vào `layer_core.v`. Các lệnh `11`–`14` mới giữ chỗ, board trả NACK 4.
+   Bộ cấu hình hiện chỉ lưu tham số của lớp conv; cần thêm `flags`, `w_base`, `b_base` mới chạy được FC1, FC2.
+2. **UART chỉ nhận từng lệnh một.** `layer_cmd_controller` chỉ nhận gói khi rảnh và không có hàng đợi.
+   Không gửi lệnh mới khi chưa có trả lời.
 
-## Tuong thich testbench
+## Đã xử lý
 
-`tb_uart_crc_top.v` con goi interface tham so cu cua `ecg_accel_top`
-(`MEM_DEPTH` va `POST_ENABLE`). Top-level hien tai dung
-`IFMAP_MEM_DEPTH`, `WGT_MEM_DEPTH`, `COUT_MAX`, va duong layer dung
-`layer_core`. Can chuyen testbench nay truoc khi xem no la bai test UART
-end-to-end hop le.
-
-## Da duoc test tap trung
-
-- Bon muc cau hinh layer duoc luu doc lap.
-- Lenh chay bi tu choi khi chua du bon muc cau hinh.
-- Moi layer nhan dung cau hinh da luu cua minh.
-- Huong bank feature-map doi sau moi layer hoan tat.
-- Trang thai cuoi chi dat duoc sau bon su kien `layer_done`.
+| Vấn đề cũ | Hiện tại |
+|---|---|
+| Trọng số không vừa một bank 16 384 byte | Cả mô hình ECG (23 408 byte) nằm trên hai bank: conv3 một bank, các lớp còn lại một bank. Chọn vị trí bằng `w_base`, `b_base` |
+| Chưa thử baud cao trên board | Board 7×7 chạy 1 500 000 baud ngày 2026-11-24: 1 306 nhịp của 8 đoạn ghi khớp golden từng bit |
+| `tb_uart_crc_top` dùng tham số cũ | Đã chuyển sang `ecg_accel_top` và giao thức lớp, 18 phép kiểm đều đạt |

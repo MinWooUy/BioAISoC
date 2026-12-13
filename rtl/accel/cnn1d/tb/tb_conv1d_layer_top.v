@@ -25,6 +25,10 @@ module tb_conv1d_layer_top;
 	wire [15:0] gap_rd_data;
 	wire busy, done, err;
 
+	reg dbg_rd_en = 0;
+	reg [15:0] dbg_rd_addr = 0;
+	wire [7:0] dbg_rd_data;
+
 	conv1d_layer_top #(
     .DATA_W(8), .ACC_W(32), 
     .ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS)
@@ -37,7 +41,8 @@ module tb_conv1d_layer_top;
 		.i_layer_start(layer_start), .i_out_len(out_len), .i_cout(cout), .i_k_len(k_len),
 		.i_window_step(window_step), .i_pool_en(pool_en), .i_gap_en(gap_en), .i_pad_next(pad_next), .i_flags(4'd0), .i_w_base(16'd0), .i_b_base(16'd0),
 		.i_gap_rd_idx(gap_rd_idx), .o_gap_rd_data(gap_rd_data),
-		.i_dbg_rd_en(1'b0), .i_dbg_rd_addr(16'd0), .o_dbg_rd_data(), .o_dbg_rd_valid(),
+		.i_dbg_rd_en(dbg_rd_en), .i_dbg_rd_addr(dbg_rd_addr), .o_dbg_rd_data(dbg_rd_data), .o_dbg_rd_valid(),
+		.i_row_len(16'd0), .i_row_skip(16'd0),
 		.o_busy(busy), .o_done(done), .o_err(err)
 	);
 
@@ -118,8 +123,8 @@ module tb_conv1d_layer_top;
 			if (layer < 3) begin
 				// output da swap sang bank DOC cua ifmap
 				for (i = 0; i < ne; i = i + 1) begin
-					if (dut.u_tile.u_ifmap_mem.read_bank_q == 1'b0) got = dut.u_tile.u_ifmap_mem.u_bank0.mem[i];
-					else got = dut.u_tile.u_ifmap_mem.u_bank1.mem[i];
+					@(negedge clk); dbg_rd_en = 1; dbg_rd_addr = i;
+					@(negedge clk); dbg_rd_en = 0; got = dbg_rd_data;
 					if (got !== emem[i]) begin
 						errors = errors + 1;
 						if (errors < 20)

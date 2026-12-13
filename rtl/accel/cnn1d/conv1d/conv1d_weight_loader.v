@@ -4,6 +4,8 @@ module conv1d_weight_loader #(
     parameter ADDR_W = 16,
     parameter CFG_W = 16,
 
+    parameter RD_BYTES = 1, // số phần tử mỗi lần đọc; DATA_W là độ rộng cả lần đọc
+
     parameter ARRAY_COLS = 3,
 
     parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS + 1)
@@ -62,7 +64,7 @@ module conv1d_weight_loader #(
     output wire [2:0] o_state_dbg
 );
 	// =====================================================
-	// Pipeline 1 byte / chu ky (giong conv1d_ifmap_loader):
+	// Pipeline 1 lan doc (RD_BYTES phan tu) / chu ky (giong conv1d_ifmap_loader):
 	//   chu ky n  : phat doc SRAM tai dia chi AGU, AGU tien, nho cot dich (col)
 	//   chu ky n+1: du lieu ve -> ghi vao FIFO cua cot; FIFO day -> giu vao skid, ngung phat doc.
 	// Bo cuc trong so: cot c (kenh col_base + c) la K byte lien tiep tai base + c*K.
@@ -111,7 +113,8 @@ module conv1d_weight_loader #(
 
 	conv1d_address_generating #(
 		.ADDR_W(ADDR_W),
-		.CFG_W(CFG_W)
+		.CFG_W(CFG_W),
+		.RD_BYTES(RD_BYTES)
 	) u_agu (
 		.i_clk(i_clk),
 		.i_reset(i_reset),
@@ -122,6 +125,7 @@ module conv1d_weight_loader #(
 		.i_base_addr(i_base_addr),
 		.i_k_len(i_k_len),
 		.i_window_step(weight_step),
+		.i_row_len({CFG_W{1'b0}}), .i_row_skip({ADDR_W{1'b0}}),   // trọng số luôn liền
 		.i_num_windows(agu_num_windows),
 
 		.o_addr(agu_addr),
@@ -141,14 +145,12 @@ module conv1d_weight_loader #(
 	// FIFO write
 	always @(*) begin
 		o_wgt_wr_en = {ARRAY_COLS{1'b0}};
-		o_wgt_wr_data = {ARRAY_COLS*DATA_W{1'b0}};
+		o_wgt_wr_data = {ARRAY_COLS{skid_q ? skid_data_q : i_sram_rd_data}};   // moi lan nhan cung du lieu, wr_en chon lan ghi
 
 		if(skid_ok) begin
 			o_wgt_wr_en[skid_col_q] = 1'b1;
-			o_wgt_wr_data[skid_col_q*DATA_W +: DATA_W] = skid_data_q;
 		end else if(pend_ok) begin
 			o_wgt_wr_en[pend_col_q] = 1'b1;
-			o_wgt_wr_data[pend_col_q*DATA_W +: DATA_W] = i_sram_rd_data;
 		end
 	end
 

@@ -5,6 +5,7 @@ module MAC(
 	
 	input wire[7:0] i_a, i_b,
 	input wire[31:0] i_init,
+	input wire i_init_en, // 1: tổng bắt đầu từ i_init (bias nạp sẵn), 0: bắt đầu từ 0
 
 	output wire[31:0] o_mac
 );
@@ -13,7 +14,7 @@ module MAC(
 	wire[31:0] FinalOutput, expand_value, acc_value;
 
 	// Mux 2:1: lần MAC đầu khởi tạo từ shadow (preload), các lần sau cộng dồn
-	assign acc_value = acc_init_q ? i_init : o_mac;
+	assign acc_value = acc_init_q ? (i_init & {32{i_init_en}}) : o_mac;
 
 //	WallaceTreeMultiplier_8x8 WLT_Mul(
 //		.A(A), .B(B),

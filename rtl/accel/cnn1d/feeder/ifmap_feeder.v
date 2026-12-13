@@ -2,7 +2,9 @@
 module ifmap_feeder #(
 	parameter DATA_W = 8,
 	parameter DEPTH = 16,
+	parameter RD_BYTES = 1, // số phần tử mỗi từ FIFO, lũy thừa của 2
 	parameter K_W = 16,
+	parameter ADDR_W = 16,
 	parameter ARRAY_ROWS = 3,
 	parameter ROW_W = (ARRAY_ROWS <= 1) ? 1 : $clog2(ARRAY_ROWS + 1)
 )(
@@ -11,7 +13,7 @@ module ifmap_feeder #(
 	
 	// preload FIFO
 	input wire [ARRAY_ROWS-1:0] i_wr_en,
-	input wire [ARRAY_ROWS*DATA_W-1:0] i_wr_data,
+	input wire [ARRAY_ROWS*RD_BYTES*DATA_W-1:0] i_wr_data,
 	
 	// input lockstep
 	input wire i_feed_step,
@@ -19,6 +21,8 @@ module ifmap_feeder #(
 	// control
 	input wire i_start_tile,
 	input wire [K_W-1:0] i_k_len,
+	input wire [K_W-1:0] i_row_len,       // chia đoạn giống conv1d_address_generating
+	input wire [ADDR_W-1:0] i_row_skip,
 	input wire [ROW_W-1:0] i_active_rows,
 	
 	// output lockstep
@@ -45,6 +49,13 @@ module ifmap_feeder #(
 	reg done_q;
 	
 	// Lockstep
+	// Mỗi từ FIFO là một lần đọc của loader: RD_BYTES phần tử, ngắn hơn nếu tới cuối đoạn.
+	// Mọi làn cùng k nên dùng chung một bộ đếm. Giữa từ thì không cần chờ FIFO.
+	reg [$clog2(RD_BYTES):0] pos_q;   // vị trí trong từ
+	reg [K_W-1:0] row_left_q, row_len_q;
+	reg split_q;                      // window có nhiều đoạn
+	wire row_end = split_q && (row_left_q == 1);
+	wire new_word = (pos_q == 0);
 	reg all_ready;
 	wire rd_fire_all;
 	
@@ -54,7 +65,7 @@ module ifmap_feeder #(
 		all_ready = 1'b1;
 		
 		for(r = 0; r < ARRAY_ROWS; r = r + 1) begin
-			if((r < active_rows_q) && o_mem_empty[r]) begin
+			if(new_word && (r < active_rows_q) && o_mem_empty[r]) begin
 				all_ready = 1'b0;
 			end
 		end
@@ -73,6 +84,10 @@ module ifmap_feeder #(
 			done_q <= 1'b0;
 			k_cnt <= {K_W{1'b0}};
 			k_len_q <= {K_W{1'b0}};
+			pos_q <= 0;
+			row_left_q <= {K_W{1'b0}};
+			row_len_q <= {K_W{1'b0}};
+			split_q <= 1'b0;
 			active_rows_q <= {ROW_W{1'b0}};
 		end else begin
 			// done chỉ pulse 1 cycle
@@ -83,11 +98,17 @@ module ifmap_feeder #(
 				busy_q <= 1'b1;
 				k_cnt <= {K_W{1'b0}};
 				k_len_q <= i_k_len;
+				pos_q <= 0;
+				row_left_q <= i_row_len;
+				row_len_q <= i_row_len;
+				split_q <= (i_row_skip != 0);
 				active_rows_q <= i_active_rows;
 			end
 			
 			// Chỉ tăng k khi tất cả active FIFO thực sự đọc cùng nhau
 			else if(rd_fire_all) begin
+				pos_q <= (row_end || pos_q == RD_BYTES - 1) ? 0 : pos_q + 1'b1;
+				row_left_q <= row_end ? row_len_q : row_left_q - 1'b1;
 				if(k_cnt == k_len_q - 1'b1) begin
 					busy_q <= 1'b0;
 					done_q <= 1'b1;
@@ -114,18 +135,20 @@ module ifmap_feeder #(
 			
 			feed_lane #(
 				.DATA_W(DATA_W),
+				.RD_BYTES(RD_BYTES),
 				.DEPTH(DEPTH),
 				.LANE_N(i)
 			) u_lane(
 				.clk(i_clk),
 				.reset(i_reset),
 				
+				.i_new_word(new_word),
 				.i_first(first_raw),
 				.i_last(last_raw),
 				
 				.wr_en(i_wr_en[i]),
 				.rd_en(lane_rd_en),
-				.wr_data(i_wr_data[i*DATA_W +: DATA_W]),
+				.wr_data(i_wr_data[i*RD_BYTES*DATA_W +: RD_BYTES*DATA_W]),
 				
 				.mem_empty(o_mem_empty[i]),
 				.mem_full(o_mem_full[i]),

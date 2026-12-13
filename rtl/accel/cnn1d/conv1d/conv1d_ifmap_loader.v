@@ -3,6 +3,7 @@ module conv1d_ifmap_loader #(
 	parameter DATA_W = 8,
 	parameter ADDR_W = 16,
 	parameter CFG_W = 16,
+	parameter RD_BYTES = 1, // số phần tử mỗi lần đọc; DATA_W là độ rộng cả lần đọc
 	parameter ARRAY_ROWS = 3,
 	parameter ROW_W = (ARRAY_ROWS <= 1) ? 1 : $clog2(ARRAY_ROWS + 1)
 )(
@@ -18,6 +19,8 @@ module conv1d_ifmap_loader #(
 	input wire [ADDR_W-1:0] i_base_addr,
 	input wire [CFG_W-1:0] i_k_len,
 	input wire [ADDR_W-1:0] i_window_step,
+	input wire [CFG_W-1:0] i_row_len,     // xem conv1d_address_generating
+	input wire [ADDR_W-1:0] i_row_skip,
 	input wire [ROW_W-1:0] i_active_rows,
 	
 	// SRAM read interface
@@ -39,7 +42,7 @@ module conv1d_ifmap_loader #(
 );
 
 	// =====================================================
-	// Pipeline 1 byte / chu ky (L04 buoc 1):
+	// Pipeline 1 lan doc (RD_BYTES phan tu) / chu ky (L04 buoc 1):
 	//   chu ky n  : AGU co dia chi va duoc phep -> phat doc SRAM, AGU tien, nho lan dich (row)
 	//   chu ky n+1: SRAM tra du lieu -> ghi thang vao FIFO cua lan do.
 	//               Neu FIFO lan do day: giu byte vao thanh ghi dem (skid) va ngung phat doc
@@ -92,7 +95,8 @@ module conv1d_ifmap_loader #(
 
 	conv1d_address_generating #(
 		.ADDR_W(ADDR_W),
-		.CFG_W(CFG_W)
+		.CFG_W(CFG_W),
+		.RD_BYTES(RD_BYTES)
 	) u_agu(
 		.i_clk(i_clk),
 		.i_reset(i_reset),
@@ -103,6 +107,7 @@ module conv1d_ifmap_loader #(
 		.i_base_addr(i_base_addr),
 		.i_k_len(i_k_len),
 		.i_window_step(i_window_step),
+		.i_row_len(i_row_len), .i_row_skip(i_row_skip),
 		.i_num_windows(agu_num_windows),
 
 		.o_addr(agu_addr),
@@ -122,14 +127,12 @@ module conv1d_ifmap_loader #(
 	// FIFO write: uu tien byte trong skid (khi co skid thi khong co byte tren duong)
 	always @(*) begin
 		o_ifm_wr_en = {ARRAY_ROWS{1'b0}};
-		o_ifm_wr_data = {ARRAY_ROWS*DATA_W{1'b0}};
+		o_ifm_wr_data = {ARRAY_ROWS{skid_q ? skid_data_q : i_sram_rd_data}};   // moi lan nhan cung du lieu, wr_en chon lan ghi
 
 		if(skid_ok) begin
 			o_ifm_wr_en[skid_row_q] = 1'b1;
-			o_ifm_wr_data[skid_row_q*DATA_W +: DATA_W] = skid_data_q;
 		end else if(pend_ok) begin
 			o_ifm_wr_en[pend_row_q] = 1'b1;
-			o_ifm_wr_data[pend_row_q*DATA_W +: DATA_W] = i_sram_rd_data;
 		end
 	end
 

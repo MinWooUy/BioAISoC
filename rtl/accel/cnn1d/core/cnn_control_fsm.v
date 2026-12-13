@@ -17,8 +17,7 @@
 // 		|
 // 		<--sa_tile_done -- SA
 //			|
-// 		scan_en --> SA
-// 		capture_en --> PSM
+// 		drain_start --> PSM
 // 		|
 // 		<--capture_done --> PSM
 // 		|
@@ -31,16 +30,20 @@
 //  | i_start = 1
 //  v
 //S_LOAD
-//  | o_feeder_start = 1 pulse
-//  | o_psm_clr      = 1 pulse
+//  | i_stream = 0: o_psm_clr, nạp bias vào PE rồi phát o_feeder_start
+//  | i_stream = 1: vào thẳng S_COMPUTE
 //  v
 //S_COMPUTE
 //  |
-//  | i_sa_tile_done = 1
+//  | i_sa_tile_done = 1 và i_drain_free = 1
+//  | o_drain_start  = 1 pulse: PSM tự xả
+//  |
+//  +--> i_stream = 1 và còn tile (i_more): ở lại S_COMPUTE
+//  |
+//  | (i_issue = 1 lúc nào trong S_COMPUTE thì phát o_feeder_start lúc đó: tile sau
+//  |  vào mảng không chờ tile trước tính xong. i_stream = 1 thì tile đầu cũng đi đường này)
 //  v
 //S_DRAIN
-//  | o_scan_en        = 1
-//  | o_psm_capture_en = 1
 //  |
 //  | i_psm_capture_done = 1
 //  v
@@ -61,15 +64,18 @@ module cnn_control_fsm (
 	input wire i_psm_capture_done,
 	input wire i_preload_done,
 	
+	// Chạy liên tiếp (conv): bỏ preload, bộ phát tile trong conv1d_tile_top quyết định lúc tile sau vào mảng
+	input wire i_stream,
+	input wire i_issue,		// xung: cho tile kế tiếp vào mảng
+	input wire i_more,		// sau tile đang tính vẫn còn tile trong mảng hoặc đang chờ
+	input wire i_drain_free,	// PSM và phần sau nó đã rảnh, được xả tile mới
+	output wire o_drain_start,	// PSM bắt đầu xả tile vừa tính xong
+	
 	// Feeder
 	output reg o_feeder_start,
 	
-	//SA
-	output reg o_scan_en,
-	
 	// PSM
 	output reg o_psm_clr,
-	output reg o_psm_capture_en,
 	// PSM tự đếm sô lân dịch
 	output reg o_preload_start,
 	
@@ -91,23 +97,23 @@ module cnn_control_fsm (
 	
 	assign state_dbg = state;
 	
+	reg done_wait;	// tile đã tính xong nhưng phần sau chưa rảnh
+	assign o_drain_start = (state == S_COMPUTE) && (i_sa_tile_done || done_wait) && i_drain_free;
+	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			state <= S_IDLE;
+			done_wait <= 1'b0;
 			
 			o_feeder_start <= 1'b0;
-			o_scan_en <= 1'b0;
 			o_psm_clr <= 1'b0;
-			o_psm_capture_en <= 1'b0;
 			o_preload_start <= 1'b0;
 
 			busy <= 1'b0;
 			done <= 1'b0;
 		end else begin
 			o_feeder_start <= 1'b0;
-			o_scan_en <= 1'b0;
 			o_psm_clr <= 1'b0;
-			o_psm_capture_en <= 1'b0;
 			o_preload_start <= 1'b0;
 			
 			busy <= 1'b0;
@@ -124,9 +130,13 @@ module cnn_control_fsm (
 				
 				S_LOAD: begin
 					busy <= 1'b1;
-					// psm_clr: PSM chốt active_rows/cols của tile mới
-					o_psm_clr <= 1'b1;
-					state <= S_PRE_KICK;
+					if(i_stream) begin
+						state <= S_COMPUTE;
+					end else begin
+						// psm_clr: PSM chốt active_cols của tile sắp preload
+						o_psm_clr <= 1'b1;
+						state <= S_PRE_KICK;
+					end
 				end
 
 				S_PRE_KICK: begin
@@ -147,17 +157,19 @@ module cnn_control_fsm (
 				S_COMPUTE: begin
 					busy <= 1'b1;
 					
+					if(i_issue) o_feeder_start <= 1'b1;
+					
 					// Feeder + SA tự chạy bằng metadata
-					if(i_sa_tile_done) begin
-						state <= S_DRAIN;
+					if(o_drain_start) begin
+						done_wait <= 1'b0;
+						if(!(i_stream && i_more)) state <= S_DRAIN;
+					end else if(i_sa_tile_done) begin
+						done_wait <= 1'b1;
 					end
 				end
 				
 				S_DRAIN: begin
 					busy <= 1'b1;
-					
-					o_scan_en <= 1'b1;
-					o_psm_capture_en <= 1'b1;
 					
 					if(i_psm_capture_done) begin
 						state <= S_DONE;

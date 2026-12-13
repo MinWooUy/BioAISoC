@@ -1,32 +1,20 @@
 `timescale 1ns/1ps
-// Ghi moc thoi gian (chu ky) cua TUNG O trong mot layer, de tach delta = tau - nap - tinh thanh cac thanh phan.
+// Ghi moc thoi gian (chu ky) cua TUNG O trong mot layer conv chay lien tiep, va so golden sau moi layer.
 //
-// Kich thich va golden giong tb_conv1d_layer_top (conv0..conv3 noi tiep, so tung byte voi golden), them
-// mot monitor chi DOC tin hieu phan cung (khong sua RTL) qua tham chieu phan cap. Moi o in mot dong
-//     TILE,<layer>,<idx>,<K>,<ru>,<cu>,<14 moc chu ky>,<n_wr>
-// Phan tich: python scripts/tile_timing_report.py rtl/cnn1d/sim/out/tb_tile_timing.log
+// Nhieu o cung nam trong duong ong, nhung o di qua moi khau theo dung thu tu: su kien thu n cua
+// mot khau thuoc ve o thu n. Monitor chi DOC tin hieu phan cung. Moi o in mot dong
+//     TILE,<layer>,<idx>,<K>,<ru>,<cu>,<8 moc chu ky>
 //
-// Chay (Git Bash, o goc repo):
-//   rtl/cnn1d/sim/run_tb.sh tb_tile_timing                                   # 7x7, chi conv0 (~21 k chu ky)
-//   rtl/cnn1d/sim/run_tb.sh --param LAST_LAYER=3 tb_tile_timing              # ca conv0..conv3 (~364 k chu ky, lau)
-//   rtl/cnn1d/sim/run_tb.sh --param ARRAY_ROWS=3 --param ARRAY_COLS=3 tb_tile_timing
+// Chay (Git Bash, trong thu muc RTL):
+//   sim/run_tb.sh tb_tile_timing                                   # 7x7, chi conv0
+//   sim/run_tb.sh --param LAST_LAYER=3 tb_tile_timing              # ca conv0..conv3
+//   sim/run_tb.sh --param ARRAY_ROWS=3 --param ARRAY_COLS=3 tb_tile_timing
 //
-// Moc (so chu ky tinh tu 0 luc bat dau mo phong; moc = chu ky dau tien tin hieu o muc nay SAU khi o bat dau):
-//   t_start    o_tile_start cua layer controller (xung phat o)          [conv1d_layer_top.ctrl_tile_start]
-//   t_ldst     tile FSM vao S_LOAD_START (hai loader duoc cap xung start)
-//   t_loaded   tile FSM vao S_CORE_START (ca hai loader xong, bat dau cap xung cho loi)
-//   t_cload    Core FSM vao S_LOAD  (psm_clr)
-//   t_ckick    Core FSM vao S_PRE_KICK (preload_start)
-//   t_cwait    Core FSM vao S_PRE_WAIT (cho preload_done)
-//   t_ccomp    Core FSM vao S_COMPUTE  (feeder_start da phat = preload xong)
-//   t_cdrain   Core FSM vao S_DRAIN (sa_tile_done: moi PE da nhan last)
-//   t_cdone    Core FSM vao S_DONE  (psm_capture_done)
-//   t_post     post_fire: o_tile_valid canh len, post-process bat dau
-//   t_postv    o_post_valid: post-process tra ket qua
-//   t_wstart   fmap_writer nhan i_start
-//   t_wdone    fmap_writer bao o_done
-//   t_commit   tile_commit: controller duoc phat o ke tiep
-//   n_wr       so byte fmap_writer ghi (wr_en hoac gap_en) trong o
+// Moc:
+//   0 start   layer controller phat o                    4 post    hau xu ly bat dau
+//   1 accept  khau nap nhan o                            5 postv   hau xu ly xong
+//   2 feed    feeder bat dau phat o vao mang                6 wstart  fmap_writer nhan o
+//   3 drain   PE cuoi tinh xong, PSM bat dau xa          7 wdone   ghi xong
 module tb_tile_timing;
 	parameter ARRAY_ROWS = 7;
 	parameter ARRAY_COLS = 7;
@@ -50,6 +38,10 @@ module tb_tile_timing;
 	wire [15:0] gap_rd_data;
 	wire busy, done, err;
 
+	reg dbg_rd_en = 0;
+	reg [15:0] dbg_rd_addr = 0;
+	wire [7:0] dbg_rd_data;
+
 	conv1d_layer_top #(
 		.DATA_W(8), .ACC_W(32),
 		.ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS)
@@ -63,7 +55,8 @@ module tb_tile_timing;
 		.i_window_step(window_step), .i_pool_en(pool_en), .i_gap_en(gap_en), .i_pad_next(pad_next),
 		.i_flags(4'd0), .i_w_base(16'd0), .i_b_base(16'd0),
 		.i_gap_rd_idx(gap_rd_idx), .o_gap_rd_data(gap_rd_data),
-		.i_dbg_rd_en(1'b0), .i_dbg_rd_addr(16'd0), .o_dbg_rd_data(), .o_dbg_rd_valid(),
+		.i_dbg_rd_en(dbg_rd_en), .i_dbg_rd_addr(dbg_rd_addr), .o_dbg_rd_data(dbg_rd_data), .o_dbg_rd_valid(),
+		.i_row_len(16'd0), .i_row_skip(16'd0),
 		.o_busy(busy), .o_done(done), .o_err(err)
 	);
 
@@ -71,83 +64,44 @@ module tb_tile_timing;
 	integer cyc = 0;
 	always @(posedge clk) cyc <= cyc + 1;
 
-	// Gia tri state cua cac FSM (khop localparam trong RTL)
-	localparam T_LOAD_START = 3'd1, T_CORE_START = 3'd3, T_DONE = 3'd5;
-	localparam C_LOAD = 3'd1, C_COMPUTE = 3'd2, C_DRAIN = 3'd3, C_DONE = 3'd4, C_PRE_KICK = 3'd5, C_PRE_WAIT = 3'd6;
+	localparam N_EV = 8, MAX_TILES = 4096;
+	integer layer;                           // layer dang chay (tb gan)
+	integer t_ev [0:N_EV*MAX_TILES-1];       // t_ev[su_kien*MAX_TILES + o]
+	integer n_ev [0:N_EV-1];
+	integer tk [0:MAX_TILES-1], tru [0:MAX_TILES-1], tcu [0:MAX_TILES-1];
+	integer tiles_bad, e, q;
 
-	wire [2:0] tile_st = dut.u_tile.state_q;
-	wire [2:0] core_st = dut.u_tile.u_compute_core.u_controller.state;
-
-	integer layer;                 // layer dang chay (tb gan)
-	integer in_tile;               // 1 giua t_start va t_commit
-	integer tile_idx, tiles_seen, tiles_bad;
-	integer tk, tru, tcu, n_wr;
-	integer t_start, t_ldst, t_loaded, t_cload, t_ckick, t_cwait, t_ccomp, t_cdrain, t_cdone;
-	integer t_post, t_postv, t_wstart, t_wdone, t_commit;
-
-	initial begin
-		in_tile = 0; tile_idx = 0; tiles_seen = 0; tiles_bad = 0; n_wr = 0;
-	end
+	wire [N_EV-1:0] ev = {dut.writer_done, dut.writer_start, dut.u_tile.o_post_valid, dut.u_tile.g_post.post_fire,
+	                      dut.tile_drain, dut.u_tile.core_feeder_start, dut.tile_accept, dut.ctrl_tile_start};
 
 	task clear_stamps;
-		begin
-			t_start = -1; t_ldst = -1; t_loaded = -1; t_cload = -1; t_ckick = -1; t_cwait = -1; t_ccomp = -1;
-			t_cdrain = -1; t_cdone = -1; t_post = -1; t_postv = -1; t_wstart = -1; t_wdone = -1; t_commit = -1;
-			n_wr = 0;
-		end
+		for (e = 0; e < N_EV; e = e + 1) n_ev[e] = 0;
 	endtask
 
-	// moc phai tang dan va du 13 moc; sai thi tinh vao tiles_bad
-	function ordered;
-		input integer dummy;
-		begin
-			ordered = (t_start >= 0) && (t_ldst >= t_start) && (t_loaded >= t_ldst) && (t_cload >= t_loaded) &&
-			          (t_ckick >= t_cload) && (t_cwait >= t_ckick) && (t_ccomp >= t_cwait) && (t_cdrain >= t_ccomp) &&
-			          (t_cdone >= t_cdrain) && (t_post >= t_ccomp) && (t_postv >= t_post) && (t_wstart >= t_postv) &&
-			          (t_wdone >= t_wstart) && (t_commit >= t_wdone) && (n_wr > 0);
+	always @(posedge clk) if (!reset) begin
+		if (dut.tile_accept) begin
+			tk[n_ev[1]] = dut.ctrl_k_len; tru[n_ev[1]] = dut.ctrl_rows; tcu[n_ev[1]] = dut.ctrl_cols;
 		end
-	endfunction
-
-	always @(posedge clk) begin
-		if (!reset) begin
-			// bat dau o: xoa moc, ghi K, ru, cu cua o
-			if (dut.ctrl_tile_start) begin
-				clear_stamps;
-				in_tile = 1;
-				t_start = cyc;
-				tk = dut.ctrl_k_len; tru = dut.ctrl_rows; tcu = dut.ctrl_cols;
-			end
-			if (in_tile) begin
-				if (t_ldst   < 0 && tile_st == T_LOAD_START) t_ldst   = cyc;
-				if (t_loaded < 0 && tile_st == T_CORE_START) t_loaded = cyc;
-				if (t_cload  < 0 && core_st == C_LOAD)       t_cload  = cyc;
-				if (t_ckick  < 0 && core_st == C_PRE_KICK)   t_ckick  = cyc;
-				if (t_cwait  < 0 && core_st == C_PRE_WAIT)   t_cwait  = cyc;
-				if (t_ccomp  < 0 && core_st == C_COMPUTE)    t_ccomp  = cyc;
-				if (t_cdrain < 0 && core_st == C_DRAIN)      t_cdrain = cyc;
-				if (t_cdone  < 0 && core_st == C_DONE)       t_cdone  = cyc;
-				if (t_post   < 0 && dut.u_tile.g_post.post_fire) t_post = cyc;
-				if (t_postv  < 0 && dut.u_tile.o_post_valid)     t_postv = cyc;
-				if (t_wstart < 0 && dut.writer_start)        t_wstart = cyc;
-				if (t_wdone  < 0 && dut.writer_done)         t_wdone  = cyc;
-				if (dut.wr_en_w || dut.gap_en_w)             n_wr = n_wr + 1;
-				if (dut.tile_commit) begin
-					t_commit = cyc;
-					tiles_seen = tiles_seen + 1;
-					if (!ordered(0)) begin
-						tiles_bad = tiles_bad + 1;
-						if (tiles_bad < 10) $display("[FAIL] layer %0d o %0d: moc khong du hoac khong tang dan", layer, tile_idx);
-					end
-					$display("TILE,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
-						layer, tile_idx, tk, tru, tcu,
-						t_start, t_ldst, t_loaded, t_cload, t_ckick, t_cwait, t_ccomp, t_cdrain, t_cdone,
-						t_post, t_postv, t_wstart, t_wdone, t_commit, n_wr);
-					tile_idx = tile_idx + 1;
-					in_tile = 0;
-				end
-			end
-		end
+		for (e = 0; e < N_EV; e = e + 1)
+			if (ev[e]) begin t_ev[e*MAX_TILES + n_ev[e]] = cyc; n_ev[e] = n_ev[e] + 1; end
 	end
+
+	// Cuoi layer: in moc tung o; moi o phai du 8 moc va cac moc khong lui
+	task report_tiles;
+		input integer n;
+		begin
+			tiles_bad = 0;
+			for (e = 0; e < N_EV; e = e + 1) if (n_ev[e] != n) tiles_bad = tiles_bad + 1;
+			for (q = 0; q < n_ev[0]; q = q + 1) begin
+				$write("TILE,%0d,%0d,%0d,%0d,%0d", layer, q, tk[q], tru[q], tcu[q]);
+				for (e = 0; e < N_EV; e = e + 1) begin
+					$write(",%0d", t_ev[e*MAX_TILES + q]);
+					if (e > 0 && t_ev[e*MAX_TILES + q] < t_ev[(e-1)*MAX_TILES + q]) tiles_bad = tiles_bad + 1;
+				end
+				$write("\n");
+			end
+		end
+	endtask
 
 	// ------------------------------------------------------------------ kich thich + golden
 	reg [7:0]  xmem  [0:511];
@@ -174,15 +128,18 @@ module tb_tile_timing;
 		end
 	endtask
 
-	// so chu ky board/mo phong 7x7 (docs/issue/L04): conv0..conv3
+	// So chu ky 7x7 cua conv0..conv3, tinh tu lich phat o, khong lay tu mo phong 7x7:
+	//   phat o sau cach o truoc max(nap, K + 1, cho phan sau), nap = max(ru, cu)*ceil(K/RD_BYTES) + 6
+	//   cho phan sau: xem muc CHO TILE VAO MANG trong conv1d_tile_top.v
+	//   ca layer = luc o cuoi ghi xong + 2*pad_next*cout + 7; hang so 7 hieu chinh tu mo phong mang 6x5
 	function integer board_cycles;
 		input integer l;
 		begin
 			case (l)
-				0: board_cycles = 21429;
-				1: board_cycles = 104379;
-				2: board_cycles = 124603;
-				default: board_cycles = 113321;
+				0: board_cycles = 4897;
+				1: board_cycles = 12335;
+				2: board_cycles = 14798;
+				default: board_cycles = 13711;
 			endcase
 		end
 	endfunction
@@ -195,7 +152,7 @@ module tb_tile_timing;
 		reset = 0;
 		repeat (2) @(negedge clk);
 
-		$display("TILE_HEADER,layer,idx,K,ru,cu,t_start,t_ldst,t_loaded,t_cload,t_ckick,t_cwait,t_ccomp,t_cdrain,t_cdone,t_post,t_postv,t_wstart,t_wdone,t_commit,n_wr");
+		$display("TILE_HEADER,layer,idx,K,ru,cu,start,accept,feed,drain,post,postv,wstart,wdone");
 		$display("CONFIG,%0d,%0d", ARRAY_ROWS, ARRAY_COLS);
 
 		// input layer 0: 366 byte, vao bank ghi roi swap
@@ -234,7 +191,7 @@ module tb_tile_timing;
 			@(negedge clk); bias_wr_en = 0; shift_wr_en = 0;
 
 			// chay layer; dem o de doi chieu voi cong thuc
-			tile_idx = 0; tiles_seen = 0; tiles_bad = 0;
+			clear_stamps;
 			cyc_start = $time / 10;
 			@(negedge clk); layer_start = 1;
 			@(negedge clk); layer_start = 0;
@@ -242,33 +199,34 @@ module tb_tile_timing;
 			@(negedge clk);
 			layer_cycles = $time / 10 - cyc_start;
 			cyc_total = cyc_total + layer_cycles;
-			$display("LAYER,%0d,%0d,%0d", layer, layer_cycles, tiles_seen);
-			$display("layer %0d xong sau %0d chu ky, %0d o, err=%0d", layer, layer_cycles, tiles_seen, err);
+			$display("LAYER,%0d,%0d,%0d", layer, layer_cycles, n_ev[7]);
+			$display("layer %0d xong sau %0d chu ky, %0d o, err=%0d", layer, layer_cycles, n_ev[7], err);
 			if (err) begin errors = errors + 1; $display("[FAIL] layer %0d: err=1 (overrun)", layer); end
 
 			// so o phai bang ceil(T / rows) * ceil(Cout / C)
 			rows_eff = pool_en ? (ARRAY_ROWS & ~1) : ARRAY_ROWS;
+			report_tiles(n_ev[7]);
 			exp_tiles = ((out_len + rows_eff - 1) / rows_eff) * ((cout + ARRAY_COLS - 1) / ARRAY_COLS);
-			if (tiles_seen != exp_tiles) begin
+			if (n_ev[7] != exp_tiles) begin
 				errors = errors + 1;
-				$display("[FAIL] layer %0d: so o = %0d, cong thuc = %0d", layer, tiles_seen, exp_tiles);
-			end else $display("[PASS] layer %0d: so o = %0d khop ceil(T/R)*ceil(Cout/C)", layer, tiles_seen);
-			if (tiles_bad != 0) errors = errors + 1;
-			else $display("[PASS] layer %0d: %0d o deu du 14 moc va tang dan", layer, tiles_seen);
+				$display("[FAIL] layer %0d: so o = %0d, cong thuc = %0d", layer, n_ev[7], exp_tiles);
+			end else $display("[PASS] layer %0d: so o = %0d khop ceil(T/R)*ceil(Cout/C)", layer, n_ev[7]);
+			if (tiles_bad != 0) begin errors = errors + 1; $display("[FAIL] layer %0d: thieu moc hoac moc lui", layer); end
+			else $display("[PASS] layer %0d: %0d o deu du 8 moc, dung thu tu", layer, n_ev[7]);
 
-			// 7x7: so chu ky phai trung so board/mo phong da ghi (L04)
+			// 7x7: so chu ky phai trung cong thuc
 			if (ARRAY_ROWS == 7 && ARRAY_COLS == 7) begin
 				if (layer_cycles != board_cycles(layer)) begin
 					errors = errors + 1;
-					$display("[FAIL] layer %0d: %0d chu ky, board/L04 = %0d", layer, layer_cycles, board_cycles(layer));
-				end else $display("[PASS] layer %0d: %0d chu ky trung so board", layer, layer_cycles);
+					$display("[FAIL] layer %0d: %0d chu ky, cong thuc = %0d", layer, layer_cycles, board_cycles(layer));
+				end else $display("[PASS] layer %0d: %0d chu ky trung cong thuc", layer, layer_cycles);
 			end
 
 			if (layer < 3) begin
 				// output da swap sang bank DOC cua ifmap
 				for (i = 0; i < ne; i = i + 1) begin
-					if (dut.u_tile.u_ifmap_mem.read_bank_q == 1'b0) got = dut.u_tile.u_ifmap_mem.u_bank0.mem[i];
-					else got = dut.u_tile.u_ifmap_mem.u_bank1.mem[i];
+					@(negedge clk); dbg_rd_en = 1; dbg_rd_addr = i;
+					@(negedge clk); dbg_rd_en = 0; got = dbg_rd_data;
 					if (got !== emem[i]) begin
 						errors = errors + 1;
 						if (errors < 20)

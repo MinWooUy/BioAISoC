@@ -35,6 +35,10 @@ module tb_fc_layers;
 	wire [15:0] gap_rd_data;
 	wire busy, done, err;
 
+	reg dbg_rd_en = 0;
+	reg [15:0] dbg_rd_addr = 0;
+	wire [7:0] dbg_rd_data;
+
 	conv1d_layer_top #(
 		.DATA_W(8), .ACC_W(32), .COUT_MAX(COUT_MAX),
 		.ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS)
@@ -48,7 +52,8 @@ module tb_fc_layers;
 		.i_window_step(window_step), .i_pool_en(pool_en), .i_gap_en(gap_en), .i_pad_next(pad_next),
 		.i_flags(flags), .i_w_base(w_base), .i_b_base(b_base),
 		.i_gap_rd_idx(16'd0), .o_gap_rd_data(gap_rd_data),
-		.i_dbg_rd_en(1'b0), .i_dbg_rd_addr(16'd0), .o_dbg_rd_data(), .o_dbg_rd_valid(),
+		.i_dbg_rd_en(dbg_rd_en), .i_dbg_rd_addr(dbg_rd_addr), .o_dbg_rd_data(dbg_rd_data), .o_dbg_rd_valid(),
+		.i_row_len(16'd0), .i_row_skip(16'd0),
 		.o_busy(busy), .o_done(done), .o_err(err)
 	);
 
@@ -58,7 +63,7 @@ module tb_fc_layers;
 	always @(posedge clk) cyc <= cyc + 1;
 
 	// Gia tri state cua cac FSM (khop localparam trong RTL)
-	localparam T_LOAD_START = 3'd1, T_CORE_START = 3'd3, T_DONE = 3'd5;
+	localparam T_LOAD_START = 3'd2,   /* S_LOAD_WAIT */ T_CORE_START = 3'd3, T_DONE = 3'd5;
 	localparam C_LOAD = 3'd1, C_COMPUTE = 3'd2, C_DRAIN = 3'd3, C_DONE = 3'd4, C_PRE_KICK = 3'd5, C_PRE_WAIT = 3'd6;
 
 	wire [2:0] tile_st = dut.u_tile.state_q;
@@ -200,13 +205,13 @@ module tb_fc_layers;
 
 	reg [31:0] got32;
 
-	function [7:0] rd_bank; // bank DOC cua ifmap
-		input integer a;
-		begin
-			if (dut.u_tile.u_ifmap_mem.read_bank_q == 1'b0) rd_bank = dut.u_tile.u_ifmap_mem.u_bank0.mem[a];
-			else rd_bank = dut.u_tile.u_ifmap_mem.u_bank1.mem[a];
+	reg [7:0] rd_bank [0:127];   // dau bank DOC cua ifmap, doc qua cong debug sau moi layer
+	task read_bank;
+		for (i = 0; i < 128; i = i + 1) begin
+			@(negedge clk); dbg_rd_en = 1; dbg_rd_addr = i;
+			@(negedge clk); dbg_rd_en = 0; rd_bank[i] = dbg_rd_data;
 		end
-	endfunction
+	endtask
 
 	task write_weights; // [Cout][K] vao bank ghi tai dia chi base, [roi swap]
 		input integer n;
@@ -294,10 +299,11 @@ module tb_fc_layers;
 			w_base = W1_BASE; b_base = B1_BASE;
 			layer = 4; tile_idx = 0;
 			run_layer(3, 32, 68, 4'b1100, cyc_fc1);
+			read_bank;
 			for (i = 0; i < 32; i = i + 1)
-				if (rd_bank(i) !== hmem[beat*32 + i]) begin
+				if (rd_bank[i] !== hmem[beat*32 + i]) begin
 					errors = errors + 1;
-					if (errors < 20) $display("[FAIL] beat %0d h[%0d]: got=%0d want=%0d", beat, i, rd_bank(i), hmem[beat*32 + i]);
+					if (errors < 20) $display("[FAIL] beat %0d h[%0d]: got=%0d want=%0d", beat, i, rd_bank[i], hmem[beat*32 + i]);
 				end
 
 			// ---- FC2 ----
@@ -311,18 +317,19 @@ module tb_fc_layers;
 			w_base = W2_BASE; b_base = B2_BASE;
 			layer = 5; tile_idx = 0;
 			run_layer(1, 4, 32, 4'b0011, cyc_fc2);
+			read_bank;
 			for (i = 0; i < 4; i = i + 1) begin
-				got32 = {rd_bank(4*i + 3), rd_bank(4*i + 2), rd_bank(4*i + 1), rd_bank(4*i)};
+				got32 = {rd_bank[4*i + 3], rd_bank[4*i + 2], rd_bank[4*i + 1], rd_bank[4*i]};
 				if (got32 !== lmem[beat*4 + i]) begin
 					errors = errors + 1;
 					$display("[FAIL] beat %0d logit[%0d]: got=%0d want=%0d", beat, i, $signed(got32), $signed(lmem[beat*4 + i]));
 				end
 			end
-			if (rd_bank(16) !== pmem[beat]) begin
+			if (rd_bank[16] !== pmem[beat]) begin
 				errors = errors + 1;
-				$display("[FAIL] beat %0d pred: got=%0d want=%0d", beat, rd_bank(16), pmem[beat]);
+				$display("[FAIL] beat %0d pred: got=%0d want=%0d", beat, rd_bank[16], pmem[beat]);
 			end
-			$display("beat %0d: pred %0d (golden %0d), FC1 %0d chu ky, FC2 %0d chu ky", beat, rd_bank(16), pmem[beat], cyc_fc1, cyc_fc2);
+			$display("beat %0d: pred %0d (golden %0d), FC1 %0d chu ky, FC2 %0d chu ky", beat, rd_bank[16], pmem[beat], cyc_fc1, cyc_fc2);
 		end
 
 		if (errors == 0 && RESIDENT)

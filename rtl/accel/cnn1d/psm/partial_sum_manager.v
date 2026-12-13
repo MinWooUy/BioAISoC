@@ -3,24 +3,15 @@
 // 
 // Controller phải đảm bảo: 1 <= i_active_cols <= ARRAY_COLS và T_capture = active_cols
 //
-// drain: col_idx = active_cols_q - 1 - cap_cnt
+// DRAIN: FSM phát một xung i_drain_start, PSM tự xả hết tile trong active_cols + 1 chu kỳ.
+// Mỗi cột đi qua hai nhịp:
+//   nhịp A: xin bias của cột (cột active_cols-1 trước, cột 0 sau cùng)
+//   nhịp B: bias vừa về tới; chụp (tổng + bias) vào o_tile, dịch chuỗi shadow một bước
+// Trong lúc xả, mảng PE được phép tính tile kế tiếp vì kết quả cũ nằm ở shadow.
 //
-// Khi:
-// cap_cnt = active_cols_q - 1
-// --> o_tile_valid = 1
-// --> o_capture_done = pulse 1 cycle
+// Xả xong cột 0 --> o_tile_valid = 1, o_capture_done = xung 1 chu kỳ
 //
-//
-// i_clr:
-// --> clear PSM
-// --> latch active_cols
-//
-// i_capture_en = 1 trong active_cols cycle
-// --> capture từng cột
-//
-// capture cuối
-// --> o_tile_valid = 1
-// --> o_capture_done pulse
+// i_clr (chỉ dùng khi có preload): chốt số cột sắp nạp bias
 
 module partial_sum_manager #(
 	parameter ACC_W = 32,
@@ -34,7 +25,8 @@ module partial_sum_manager #(
 	
 	// Control
 	input wire i_clr,
-	input wire i_capture_en,
+	input wire i_drain_start,	// Xung: xả tile vừa tính xong (kích thước lấy ở i_active_rows/cols lúc này)
+	input wire i_add_bias,	// 1: cộng bias của kênh vào kết quả lúc xả, khi đó không cần preload
 	input wire i_preload_start, // Xung sau khi i_clr
 	input wire i_preload_mode,	// 0: ZERO; 1: BIAS (phát chung cho mọi hàng)
 	
@@ -69,17 +61,20 @@ module partial_sum_manager #(
 	output wire o_drain_shift	
 );
 
-	// Đếm số cột đã capture
-	reg [COL_W-1:0] cap_cnt;
-	
-	// Config đã latch của tile hiện tại
-	reg [ROW_W-1:0] active_rows_q;
-	reg [COL_W-1:0] active_cols_q;
+	reg [COL_W-1:0] active_cols_q;	// số cột của tile đang preload
 	reg pre_busy, pre_shift_q, pre_last_q;
 	reg [COL_W-1:0] pre_idx;
 
-	assign o_bias_rd_en = pre_busy & i_preload_mode;
-	assign o_bias_rd_idx = active_cols_q - 1'b1 - pre_idx;
+	// Tile đang xả
+	reg [ROW_W-1:0] drain_rows_q;
+	reg [COL_W-1:0] drain_cols_q;
+	reg req_busy, shift_q;			// nhịp A còn cột phải xin; nhịp B đang có cột
+	reg [COL_W-1:0] req_idx, shift_idx;	// cột ở nhịp A, cột ở nhịp B
+	wire drain_fire = shift_q && i_drain_ready;
+	wire req_fire = req_busy && (!shift_q || i_drain_ready);
+
+	assign o_bias_rd_en = (pre_busy & i_preload_mode) | (req_fire & i_add_bias);
+	assign o_bias_rd_idx = pre_busy ? (active_cols_q - 1'b1 - pre_idx) : req_idx;
 	assign o_preload_shift = pre_shift_q;
 
 	// Ngoài lúc preload luôn bơm 0
@@ -116,34 +111,29 @@ module partial_sum_manager #(
 		.COL_W(COL_W)
 	) u_scan_endpoint_mux(
 		.i_scan_taps(i_scan_taps),
-		.i_active_cols(active_cols_q),
+		.i_active_cols(drain_cols_q),
 		.o_scan_pe(scan_pe)
 	);
 	
-	// DRAIN: FSM bật i_capture_en suốt S_DRAIN (cho phép drain)
 	// Mỗi lần bắt tay = chụp vào o_tile + đẩy ra stream + dịch chuỗi đúng 1 lần.
-	wire drain_active = i_capture_en && !o_tile_valid && (active_rows_q != {ROW_W{1'b0}}) && (active_cols_q != {COL_W{1'b0}});
-	wire drain_fire = drain_active && i_drain_ready;
-	
-	assign o_drain_valid = drain_active;
-	assign o_drain_idx = active_cols_q - 1'b1 - cap_cnt;
+	// o_drain_vec là tổng thô của mảng PE, chưa cộng bias.
+	assign o_drain_valid = shift_q;
+	assign o_drain_idx = shift_idx;
 	assign o_drain_vec = scan_pe;
 	assign o_drain_shift = drain_fire;
+	wire [ACC_W-1:0] drain_bias = i_add_bias ? i_bias_rd_data : {ACC_W{1'b0}};
 
-	// Capture logic
-	// scan order:
-	// cycle 0: col = active_cols - 1
-	// cycle 1: col = active_cols - 2
-	// ...
-	// cycle cuối: col = 0
-	
 	integer r, c;
 	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
-			cap_cnt <= {COL_W{1'b0}};
-			active_rows_q <= {ROW_W{1'b0}};
 			active_cols_q <= {COL_W{1'b0}};
+			drain_rows_q <= {ROW_W{1'b0}};
+			drain_cols_q <= {COL_W{1'b0}};
+			req_busy <= 1'b0;
+			shift_q <= 1'b0;
+			req_idx <= {COL_W{1'b0}};
+			shift_idx <= {COL_W{1'b0}};
 			
 			o_tile <= {(ARRAY_ROWS*ARRAY_COLS*ACC_W){1'b0}};
 			o_tile_valid <= 1'b0;
@@ -151,34 +141,45 @@ module partial_sum_manager #(
 		end else begin
 			o_capture_done <= 1'b0;
 			
-			// Chuẩn bị tile mới
-			if(i_clr) begin
-				cap_cnt <= {COL_W{1'b0}};
-				active_rows_q <= i_active_rows;
-				active_cols_q <= i_active_cols;
+			if(i_clr) active_cols_q <= i_active_cols;
+			
+			// Nhịp A
+			if(i_drain_start) begin
+				drain_rows_q <= i_active_rows;
+				drain_cols_q <= i_active_cols;
+				req_busy <= 1'b1;
+				req_idx <= i_active_cols - 1'b1;
 				
 				o_tile <= {(ARRAY_ROWS*ARRAY_COLS*ACC_W){1'b0}};
 				o_tile_valid <= 1'b0;
+			end else if(req_fire) begin
+				if(req_idx == {COL_W{1'b0}}) req_busy <= 1'b0;
+				else req_idx <= req_idx - 1'b1;
 			end
 			
-			// Capture
-			else if(drain_fire) begin
+			// Nhịp B
+			if(req_fire) begin
+				shift_q <= 1'b1;
+				shift_idx <= req_idx;
+			end else if(i_drain_ready) begin
+				shift_q <= 1'b0;
+			end
+			
+			if(drain_fire) begin
 				// Tất cả active row capture song song
 				// Dùng chỉ số hằng (r, c) và so sánh cột: nếu ghi bằng chỉ số biến, bộ tổng hợp
 				// coi cột có thể tràn sang hàng khác và thêm mux thừa.
 				for(r = 0; r < ARRAY_ROWS; r = r + 1) begin
 					for(c = 0; c < ARRAY_COLS; c = c + 1) begin
-						if((r < active_rows_q) && (o_drain_idx == c))
-							o_tile[(r*ARRAY_COLS + c)*ACC_W +: ACC_W] <= scan_pe[r*ACC_W +: ACC_W];
+						if((r < drain_rows_q) && (shift_idx == c))
+							o_tile[(r*ARRAY_COLS + c)*ACC_W +: ACC_W] <= scan_pe[r*ACC_W +: ACC_W] + drain_bias;
 					end
 				end
 				
-				// Capture cột cuối cùng
-				if(cap_cnt == active_cols_q - 1'b1) begin
+				// Cột cuối cùng
+				if(shift_idx == {COL_W{1'b0}}) begin
 					o_tile_valid <= 1'b1;
 					o_capture_done <= 1'b1;
-				end else begin
-					cap_cnt <= cap_cnt + 1'b1;
 				end
 			end
 		end

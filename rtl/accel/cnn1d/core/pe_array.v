@@ -10,6 +10,7 @@ module pe_array#(
   
   input wire i_clear_acc,
   input wire i_scan_en,
+  input wire i_init_en,
   
   input wire[ARRAY_ROWS-1:0] i_act_valid, i_act_first, i_act_last,
   input wire[ARRAY_COLS-1:0] i_wgt_valid, i_wgt_first, i_wgt_last,
@@ -90,7 +91,7 @@ module pe_array#(
 				.DATA_W(DATA_W), .ACC_W(ACC_W)
 			)u_pe(
 				.i_clk(i_clk), .i_reset(i_reset),
-				.i_clear_acc(i_clear_acc), .i_scan_en(i_scan_en),
+				.i_clear_acc(i_clear_acc), .i_scan_en(i_scan_en), .i_init_en(i_init_en),
 				
 				.i_act_valid(act_valid_link[row*(ARRAY_COLS+1)+col]),
 				.i_act_first(act_first_link[row*(ARRAY_COLS+1)+col]),

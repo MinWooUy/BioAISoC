@@ -8,6 +8,9 @@
 #   sim/run_tb.sh --wave tb_ring_buffer     # chạy và ghi mọi tín hiệu vào sim/out/<tb>.wlf
 #   sim/run_tb.sh --gui  tb_ring_buffer     # mở ModelSim GUI, thêm mọi tín hiệu vào cửa sổ wave
 #   sim/run_tb.sh --param ARRAY_ROWS=7 --param ARRAY_COLS=7 tb_conv1d_tile_top
+#   MODEL=ppg WINDOWS=2 sim/run_tb.sh --iverilog tb_model_layers   # trọn một mạng (ecg | ppg), không nằm trong all
+#   EXPORT=../../../ml/export/ppg_v1 MODEL=ppg sim/run_tb.sh --iverilog tb_model_layers   # bộ trọng số khác bộ mặc định
+#   DUMP=../../../build/dbg LAYERS=2 MODEL=ecg sim/run_tb.sh --iverilog tb_model_layers     # ghi đầu ra từng lớp để so bằng common/compare.py; chỉ chạy 2 lớp đầu
 #
 # Mã thoát: 0 khi mọi testbench PASS, 1 khi có testbench lỗi hoặc FAIL.
 # Đổi đường dẫn ModelSim bằng biến MODELSIM nếu cài chỗ khác.
@@ -86,6 +89,14 @@ tb_args() {
 		tb_post_process)
 			"${PYTHON:-python}" sim/gen_post_vectors.py "$OUT/post_vectors.txt" > /dev/null || return 1
 			TB_ARGS+=("+vectors=$OUT/post_vectors.txt") ;;
+		tb_model_layers)
+			local model=${MODEL:-ppg} export_dir=()
+			[ -n "${EXPORT:-}" ] && export_dir=(--export "$EXPORT")
+			"${PYTHON:-python}" ../../../model/scripts/gen_c_model.py --model "$model" "${export_dir[@]}" \
+				--rtl-vectors "$OUT/$model" --windows "${WINDOWS:-1}" > /dev/null || return 1
+			TB_ARGS+=("+dir=$OUT/$model")
+			[ -n "${LAYERS:-}" ] && TB_ARGS+=("+layers=$LAYERS")
+			if [ -n "${DUMP:-}" ]; then mkdir -p "$DUMP/rtl"; TB_ARGS+=("+dump=$DUMP/rtl"); fi ;;
 	esac
 }
 
@@ -138,7 +149,12 @@ target="${1:?Cần tên testbench, ví dụ: sim/run_tb.sh tb_conv1d_tile_top}"
 if [ "$target" = all ]; then
 	[ "$MODE" = gui ] && { echo "--gui chỉ chạy được với 1 testbench"; exit 1; }
 	failed=0
-	for f in tb/*.v; do run_one "$(basename "$f" .v)" || failed=$((failed + 1)); done
+	for f in tb/*.v; do
+		tb=$(basename "$f" .v)
+		# Chạy trọn một mạng mất hàng chục phút nên chỉ chạy khi gọi đúng tên
+		if [ "$tb" = tb_model_layers ]; then echo "$tb: không nằm trong all, chạy riêng khi cần"; continue; fi
+		run_one "$tb" || failed=$((failed + 1))
+	done
 	echo "----"
 	if [ "$failed" -eq 0 ]; then echo "REGRESSION: tất cả PASS"; else echo "REGRESSION: $failed testbench lỗi"; exit 1; fi
 else

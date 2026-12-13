@@ -155,7 +155,7 @@ module tb_uart_crc_top;
         // 5. Rac truoc SOF (co ca a5 le) roi INFO: van giai ma dung, kiem noi dung INFO
         send_byte(8'h11); send_byte(8'ha5); send_byte(8'h00); send_byte(8'h5a);
         res(8'h15, 0);
-        if (rsp_len !== 22 || rsp[0] !== 2 || rsp[1] !== ROWS || rsp[2] !== COLS || rsp[3] !== 8'h3f)
+        if (rsp_len !== 22 || rsp[0] !== 2 || rsp[1] !== ROWS || rsp[2] !== COLS || rsp[3] !== 8'h7f)
             $fatal(1, "INFO dau sai: len %0d [%0d %0d %0d %02h]", rsp_len, rsp[0], rsp[1], rsp[2], rsp[3]);
         if ({rsp[7], rsp[6], rsp[5], rsp[4]} !== 1600000 || {rsp[11], rsp[10], rsp[9], rsp[8]} !== 100000 ||
             {rsp[13], rsp[12]} !== IFD || {rsp[15], rsp[14]} !== WGD || {rsp[17], rsp[16]} !== FEED ||
@@ -184,6 +184,11 @@ module tb_uart_crc_top;
         nack(8'h0d, 12, 2, "CONFIG argmax thieu int32");
         cfg11(1, 2, 3, 3, 0); req[11] = 0; req[12] = WGD - 4; req[13] = 0; req[14] = 0; req[15] = 0;
         nack(8'h0d, 16, 2, "CONFIG w_base+cout*k > WGT");
+        for (i = 11; i < 20; i = i + 1) req[i] = 0;
+        cfg11(1, 1, 8, 2, 0); req[18] = 2;
+        nack(8'h0d, 20, 2, "CONFIG row_skip ma row_len = 0");
+        cfg11(1, 1, FEED, 1, 0); req[16] = 1; req[18] = 1;   // moi hang 1 byte chiem 1 tu FIFO, FIFO co FEED/4 tu
+        nack(8'h0d, 20, 2, "CONFIG cua so khong vua FIFO");
         nack(8'h0e, 0, 3, "RUN sau CONFIG loi");
         // READ_FMAP sai tham so: RTL tra ma 3 (chu thich dau file ghi 2, xem log)
         req[0] = 0; req[1] = 0; req[2] = 0;

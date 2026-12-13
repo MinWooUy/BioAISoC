@@ -2,10 +2,13 @@
 // conv1d_layer_top: tu chay TRON MOT LAYER Conv1D (bias + requant + ReLU [+ MaxPool2] [+ GAP]).
 //
 //   layer_controller --tile_start--> conv1d_tile_top (feeder + PE + PSM + post)
-//          ^                                  | o_post_valid
-//          | tile_commit                     v
-//          +------------------------- fmap_writer --> ghi vao bank GHI cua ifmap ping-pong
-//                                              \--> (GAP) cong don vao gap_mem
+//          ^   ^  conv: tile_accept      |    | o_post_valid
+//          |   +-------------------------+    v
+//          | FC: tile_commit           fmap_writer --> ghi vao bank GHI cua ifmap ping-pong
+//          +------------------------------+      \--> (GAP) cong don vao gap_mem
+//
+// Conv chay lien tiep: trong luc mot tile dang tinh thi tile sau duoc nap san vao FIFO, vao mang PE ngay khi
+// feeder ranh; tile tinh xong duoc xa, luong tu hoa va ghi trong nen. FC (row_combine, out_int32) van lam tron tung tile.
 //
 // Quy uoc bo nho (ca vao lan ra deu "channel-last"):  X[t][c]  -> dia chi = (t + pad)*C + c
 //   - Layer doc input tu bank DOC cua ifmap ping-pong, ghi output vao bank GHI.
@@ -79,6 +82,9 @@ module conv1d_layer_top #(
   input wire [3:0] i_flags, // xem dau file: out_int32, argmax, row_combine, gap_in
   input wire [ADDR_W-1:0] i_w_base, // dia chi goc trong so cua layer trong bank DOC weight
   input wire [CFG_W-1:0] i_b_base,  // dia chi goc bias: bias kenh c o bias_mem[i_b_base + c]
+  // Dilation d: i_row_len = Cin, i_row_skip = (d-1)*Cin, i_k_len la boi cua i_row_len. i_row_skip = 0: cua so lien
+  input wire [CFG_W-1:0] i_row_len,
+  input wire [ADDR_W-1:0] i_row_skip,
 
   // Đọc kết quả GAP
   input wire [CFG_W-1:0] i_gap_rd_idx,  
@@ -101,6 +107,8 @@ module conv1d_layer_top #(
 	// =====================================================
 	reg [CFG_W-1:0] out_len_q, cout_q, k_len_q, pad_q;
 	reg [ADDR_W-1:0] window_step_q;
+	reg [CFG_W-1:0] row_len_q;
+	reg [ADDR_W-1:0] row_skip_q;
 	reg pool_q, gap_q;
 	reg [3:0] flags_q;
 	reg [ADDR_W-1:0] w_base_q;
@@ -142,7 +150,19 @@ module conv1d_layer_top #(
 	reg xs_done; // buoc sau PE (out_int32) da ghi xong tile
 	wire tile_written = writer_done | xs_done;
 	reg commit_pending;
-	wire tile_commit = commit_pending && !tile_busy;
+
+	// Conv: controller sang tile ke ngay khi tile_top nhan tile. FC: cho ghi xong nhu truoc.
+	wire stream = !f_comb && !f_i32;
+	wire tile_accept;
+	wire tile_commit = stream ? tile_accept : (commit_pending && !tile_busy);
+
+	// Tile dang o phan sau mang PE (xa -> hau xu ly -> cho ghi). Phan sau giu duoc mot tile.
+	wire tile_drain, writer_start;
+	wire [CFG_W-1:0] post_row_base, post_col_base;
+	wire [ROW_W-1:0] post_rows;
+	wire [COL_W-1:0] post_cols;
+	reg post_full;
+	reg [2:0] inflight;                         // so tile da nhan ma chua ghi xong: 1 dang nap, 2 trong mang, 2 o phan sau
 
 	conv1d_layer_controller #(
 		.ADDR_W(ADDR_W), .CFG_W(CFG_W), .ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS)
@@ -161,6 +181,17 @@ module conv1d_layer_top #(
 		.o_k_len(ctrl_k_len), .o_window_step(ctrl_window_step),
 		.o_busy(ctrl_busy), .o_done(ctrl_done), .o_state_dbg(ctrl_dbg)
 	);
+
+	always @(posedge i_clk or posedge i_reset) begin
+		if(i_reset) begin
+			post_full <= 1'b0;
+			inflight <= 3'd0;
+		end else begin
+			if(tile_drain) post_full <= 1'b1;
+			else if(writer_start || xs_done) post_full <= 1'b0;
+			inflight <= inflight + tile_accept - tile_written;
+		end
+	end
 
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) commit_pending <= 1'b0;
@@ -183,11 +214,13 @@ module conv1d_layer_top #(
 	wire tile_bias_rd_en;
 	wire [COL_W-1:0] tile_bias_rd_idx;
 
-	// Cong doc bias dung chung: PSM (preload dau tile) va buoc row_combine (sau tile) khong trung nhau
+	// Cong doc bias dung chung: PSM (conv: luc xa; FC: preload dau tile) va buoc row_combine (sau tile)
+	// khong trung nhau. Conv doc bias / shift cua tile dang xa, FC cua tile dang chay.
+	wire [CFG_W-1:0] bias_col_base = stream ? post_col_base : ctrl_col_base;
 	wire xs_rd_en;
 	wire [CFG_W-1:0] xs_ch;
 	wire bias_rd_en_any = tile_bias_rd_en | xs_rd_en;
-	wire [CFG_W-1:0] bias_rd_addr_any = b_base_q + (xs_rd_en ? xs_ch : (ctrl_col_base + tile_bias_rd_idx));
+	wire [CFG_W-1:0] bias_rd_addr_any = b_base_q + (xs_rd_en ? xs_ch : (bias_col_base + tile_bias_rd_idx));
 	wire shift_hi = i_shift_wr_addr[CH_W];
 	reg [DATA_W-1:0] preshift_rd, so_rd;
 
@@ -202,14 +235,14 @@ module conv1d_layer_top #(
 		end
 	end
 
-	// Shift cua cac cot trong tile: kenh (col_base + c). Ngoai pham vi -> 0 (cot khong dung, post che).
+	// Shift cua cac cot trong tile dang hau xu ly: kenh (post_col_base + c). Ngoai pham vi -> 0 (cot khong dung, post che).
 	reg [ARRAY_COLS*8-1:0] post_shift;
 	integer sc;
 	always @* begin
 		post_shift = {(ARRAY_COLS*8){1'b0}};
 		for(sc = 0; sc < ARRAY_COLS; sc = sc + 1)
-			if((ctrl_col_base + sc) < COUT_MAX)
-				post_shift[sc*8 +: 8] = shift_mem[ctrl_col_base + sc];
+			if((post_col_base + sc) < COUT_MAX)
+				post_shift[sc*8 +: 8] = shift_mem[post_col_base + sc];
 	end
 
 	// =====================================================
@@ -260,8 +293,15 @@ module conv1d_layer_top #(
 		.i_clk(i_clk), .i_reset(i_reset),
 		.i_start(ctrl_tile_start),
 		.i_k_len(ctrl_k_len), .i_window_step(ctrl_window_step),
+		.i_row_len(row_len_q), .i_row_skip(row_skip_q),
 		.i_active_rows(ctrl_rows), .i_active_cols(ctrl_cols),
 		.i_ifmap_base_addr(ctrl_x_base), .i_wgt_base_addr(ctrl_w_base),
+
+		.i_stream(stream), .i_pool_en(pool_q), .i_drain_free(!post_full),
+		.o_accept(tile_accept), .o_drain_start(tile_drain),
+		.i_row_base(ctrl_row_base), .i_col_base(ctrl_col_base),
+		.o_post_row_base(post_row_base), .o_post_col_base(post_col_base),
+		.o_post_rows(post_rows), .o_post_cols(post_cols),
 
 		.i_preload_mode(1'b1),
 		.i_bias_rd_data(bias_rd_data),
@@ -420,7 +460,14 @@ module conv1d_layer_top #(
 	wire [CFG_W-1:0] gap_idx_w;
 	wire [7:0] gap_data_w;
 	wire writer_overrun;
-	wire writer_start = (tile_ready && !f_comb && !f_i32) || comb_fire;
+	wire writer_ready;
+	reg post_hold;                              // ket qua da co nhung writer con ghi tile truoc
+	wire post_avail = stream && (tile_ready || post_hold);
+	assign writer_start = (post_avail && writer_ready) || comb_fire;
+	always @(posedge i_clk or posedge i_reset) begin
+		if(i_reset) post_hold <= 1'b0;
+		else post_hold <= post_avail && !writer_ready;
+	end
 
 	fmap_writer #(
 		.DATA_W(8), .ARRAY_ROWS(ARRAY_ROWS), .ARRAY_COLS(ARRAY_COLS),
@@ -429,14 +476,14 @@ module conv1d_layer_top #(
 		.i_clk(i_clk), .i_reset(i_reset),
 		.i_start(writer_start), .i_clear_overrun(i_layer_start && lstate == L_IDLE),
 		.i_tile(f_comb ? comb_tile : post_tile),
-		.i_row_base(ctrl_row_base), .i_col_base(ctrl_col_base),
-		.i_active_rows(f_comb ? {{(ROW_W-1){1'b0}}, 1'b1} : ctrl_rows), .i_active_cols(ctrl_cols),
+		.i_row_base(post_row_base), .i_col_base(post_col_base),
+		.i_active_rows(f_comb ? {{(ROW_W-1){1'b0}}, 1'b1} : post_rows), .i_active_cols(post_cols),
 		.i_out_channels(cout_q), .i_output_base({OUT_ADDR_W{1'b0}}),
 		.i_row_pad(pad_q),
 		.i_pool_en(pool_q), .i_gap_en(gap_q),
 		.o_wr_en(wr_en_w), .o_wr_addr(wr_addr_w), .o_wr_data(wr_data_w),
 		.o_gap_en(gap_en_w), .o_gap_idx(gap_idx_w), .o_gap_data(gap_data_w),
-		.o_ready(), .o_overrun(writer_overrun), .o_done(writer_done)
+		.o_ready(writer_ready), .o_overrun(writer_overrun), .o_done(writer_done)
 	);
 	assign o_err = writer_overrun;
 
@@ -494,6 +541,7 @@ module conv1d_layer_top #(
 		if(i_reset) begin
 			lstate <= L_IDLE;
 			out_len_q <= 0; cout_q <= 0; k_len_q <= 0; pad_q <= 0; window_step_q <= 0;
+			row_len_q <= 0; row_skip_q <= 0;
 			pool_q <= 0; gap_q <= 0; flags_q <= 0; gap_cout_q <= 0;
 			w_base_q <= 0; b_base_q <= 0;
 			pad_i <= 0; pk_r <= 0; pk_j <= 0;
@@ -504,6 +552,7 @@ module conv1d_layer_top #(
 				L_IDLE: if(i_layer_start) begin
 					out_len_q <= i_out_len; cout_q <= i_cout; k_len_q <= i_k_len;
 					window_step_q <= i_window_step;
+					row_len_q <= i_row_len; row_skip_q <= i_row_skip;
 					pool_q <= i_pool_en; gap_q <= i_gap_en;
 					flags_q <= i_flags;
 					w_base_q <= i_w_base; b_base_q <= i_b_base;
@@ -530,7 +579,7 @@ module conv1d_layer_top #(
 					else pad_i <= pad_i + 1;
 				end
 
-				L_RUN: if(ctrl_done) lstate <= (f_i32 && f_argmax) ? L_PRED : L_FIN;
+				L_RUN: if(ctrl_done && inflight == 3'd0) lstate <= (f_i32 && f_argmax) ? L_PRED : L_FIN;
 
 				L_PRED: lstate <= L_FIN; // ghi nhan argmax tai dia chi 4*cout
 

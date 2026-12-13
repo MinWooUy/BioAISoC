@@ -7,6 +7,7 @@ module pe_top #(
 	
 	input wire i_clear_acc,
 	input wire i_scan_en,
+	input wire i_init_en,
 	
 	input wire i_act_valid, i_wgt_valid,
 	input wire i_act_first, i_wgt_first,
@@ -87,7 +88,7 @@ module pe_top #(
 		.i_scan_en(i_scan_en), 
 		.i_capture_en(capture_en), 
 		.i_compute_en(compute_en),
-		.i_acc_init(acc_init),
+		.i_acc_init(acc_init), .i_init_en(i_init_en),
 		.i_image(i_a), .i_weight(i_b),
 		.i_pe(i_scan_in),
 	

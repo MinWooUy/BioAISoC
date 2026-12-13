@@ -14,22 +14,27 @@
 `timescale 1ns/1ps
 
 module tb_conv1d_tile_corner;
-	wire done16, done16b, done1024, done7x7;
-	wire [31:0] err16, err16b, err1024, err7x7;
+	wire done16, done16b, done16s, done1024, done7x7, done7x7s;
+	wire [31:0] err16, err16b, err16s, err1024, err7x7, err7x7s;
 
 	tb_conv1d_tile_corner_unit #(.FEEDER_DEPTH(16),   .MEM_DEPTH(256),  .N_RANDOM(40), .SEED(11), .PRELOAD_BIAS(0))
 		u_d16   (.o_done(done16),   .o_errors(err16));
 	tb_conv1d_tile_corner_unit #(.FEEDER_DEPTH(16),   .MEM_DEPTH(256),  .N_RANDOM(40), .SEED(11), .PRELOAD_BIAS(1), .DRAIN_BP(1))
 		u_d16b  (.o_done(done16b),  .o_errors(err16b));
+	tb_conv1d_tile_corner_unit #(.FEEDER_DEPTH(16),   .MEM_DEPTH(256),  .N_RANDOM(40), .SEED(17), .PRELOAD_BIAS(1), .STREAM(1), .DRAIN_BP(1))
+		u_d16s  (.o_done(done16s),  .o_errors(err16s));
 	tb_conv1d_tile_corner_unit #(.FEEDER_DEPTH(1024), .MEM_DEPTH(4096), .N_RANDOM(6),  .SEED(23), .PRELOAD_BIAS(1), .DRAIN_BP(1))
 		u_d1024 (.o_done(done1024), .o_errors(err1024));
 	// Mảng 7x7 với FEEDER_DEPTH=1024, K tới 1025. MEM_DEPTH phải >= COLS*K + 4 = 7172
 	// (vùng trọng số của tile K=1024 cần 7 cột x 1024), nên đặt 8192.
 	tb_conv1d_tile_corner_unit #(.ARRAY_ROWS(7), .ARRAY_COLS(7), .FEEDER_DEPTH(1024), .MEM_DEPTH(8192), .N_RANDOM(4), .SEED(31), .PRELOAD_BIAS(1), .DRAIN_BP(1))
 		u_d1024_7x7 (.o_done(done7x7), .o_errors(err7x7));
+	// 7x7 doc 8 byte moi chu ky, 16 tu FIFO: cua so chia doan dai
+	tb_conv1d_tile_corner_unit #(.FEEDER_DEPTH(64), .MEM_DEPTH(2048), .N_RANDOM(20), .SEED(37), .PRELOAD_BIAS(1), .STREAM(1), .DRAIN_BP(1), .ARRAY_ROWS(7), .ARRAY_COLS(7))
+		u_d64s_7x7 (.o_done(done7x7s), .o_errors(err7x7s));
 
 	initial begin
-		wait(done16 && done16b && done1024 && done7x7);
+		wait(done16 && done16b && done16s && done1024 && done7x7 && done7x7s);
 		#20;
 		$display("==============================================");
 		$display(" CONV1D TILE CORNER TEST SUMMARY");
@@ -37,7 +42,9 @@ module tb_conv1d_tile_corner;
 		$display("   FEEDER_DEPTH=16b,	preload bias, 	drain backpressure  : %0d loi", err16b);
 		$display("   FEEDER_DEPTH=1024,	preload bias, 	drain backpressure  : %0d loi", err1024);
 		$display("   7x7, FEEDER_DEPTH=1024, preload bias, drain backpressure : %0d loi", err7x7);
-		if (err16 == 0 && err16b == 0 && err1024 == 0 && err7x7 == 0)
+		$display("   FEEDER_DEPTH=16s,	chay lien tiep,	drain backpressure  : %0d loi", err16s);
+		$display("   7x7, FEEDER_DEPTH=64s, chay lien tiep, drain backpressure : %0d loi", err7x7s);
+		if (err16 == 0 && err16b == 0 && err16s == 0 && err1024 == 0 && err7x7 == 0 && err7x7s == 0)
 			$display(" RESULT : ALL TESTS PASSED");
 		else
 			$display(" RESULT : FAILED");
@@ -58,6 +65,7 @@ module tb_conv1d_tile_corner_unit #(
 	parameter N_RANDOM     = 20,
 	parameter SEED         = 1,
 	parameter PRELOAD_BIAS = 0,
+	parameter STREAM       = 0, // 1: chế độ chạy liên tiếp (conv), bias cộng lúc xả thay vì nạp trước
 	parameter DRAIN_BP     = 0, // 1: i_drain_ready bật tắt ngẫu nhiên
 	parameter ARRAY_ROWS   = 3,
 	parameter ARRAY_COLS   = 3
@@ -104,13 +112,18 @@ module tb_conv1d_tile_corner_unit #(
 	wire [COL_W-1:0] o_drain_idx;
 	wire [ARRAY_ROWS*ACC_W-1:0] o_drain_vec;
 
+	localparam BIAS_DEPTH = 64;
+	reg signed [ACC_W-1:0] bias_mem [0:BIAS_DEPTH-1];
+	reg signed [ACC_W-1:0] bias_q;
+
 	// Bộ thu stream drain: ghép lại thành ma trận để so với kỳ vọng
 	reg signed [ACC_W-1:0] str_c [0:ARRAY_ROWS*ARRAY_COLS-1];
 	integer str_cnt, str_r, bp_seed;
 	always @(posedge i_clk) begin
 		if (o_drain_valid && i_drain_ready) begin
 			for (str_r = 0; str_r < ARRAY_ROWS; str_r = str_r + 1)
-				str_c[str_r * ARRAY_COLS + o_drain_idx] = o_drain_vec[str_r * ACC_W +: ACC_W];
+				str_c[str_r * ARRAY_COLS + o_drain_idx] = o_drain_vec[str_r * ACC_W +: ACC_W]
+					+ ((STREAM && PRELOAD_BIAS) ? bias_q : 0);   // stream là tổng thô: bias chỉ cộng vào o_tile
 			str_cnt = str_cnt + 1;
 		end
 	end
@@ -121,10 +134,8 @@ module tb_conv1d_tile_corner_unit #(
 	end
 
 	// BISA RAM: địa chỉ = bias_base + idx (bias_base đóng vai cbase + col_base), đọc trễ 1 chu kỳ
-	localparam BIAS_DEPTH = 64;
-	reg signed [ACC_W-1:0] bias_mem [0:BIAS_DEPTH-1];
-	reg signed [ACC_W-1:0] bias_q;
 
+	integer row_len = 0, row_skip = 0;   // cửa sổ chia đoạn (dilation), 0: cửa sổ liền
 	integer bias_base;
 	integer bias_reads;
 
@@ -151,6 +162,10 @@ module tb_conv1d_tile_corner_unit #(
 		.i_ifmap_mem_wr_data(i_ifmap_mem_wr_data), .i_ifmap_mem_swap(i_ifmap_mem_swap),
 		.i_wgt_mem_wr_en(i_wgt_mem_wr_en), .i_wgt_mem_wr_addr(i_wgt_mem_wr_addr),
 		.i_wgt_mem_wr_data(i_wgt_mem_wr_data), .i_wgt_mem_swap(i_wgt_mem_swap),
+		.i_stream(STREAM[0]), .i_pool_en(1'b0), .i_drain_free(1'b1), .o_accept(), .o_drain_start(),
+		.i_row_base({CFG_W{1'b0}}), .i_col_base({CFG_W{1'b0}}), .o_post_row_base(), .o_post_col_base(),
+		.o_post_rows(), .o_post_cols(),
+		.i_row_len(row_len[CFG_W-1:0]), .i_row_skip(row_skip[ADDR_W-1:0]),
 		.i_preload_mode(PRELOAD_BIAS[0]), .i_bias_rd_data(bias_q),
 		.o_bias_rd_en(o_bias_rd_en), .o_bias_rd_idx(o_bias_rd_idx),
 		.i_drain_ready(i_drain_ready), .o_drain_valid(o_drain_valid),
@@ -254,12 +269,17 @@ module tb_conv1d_tile_corner_unit #(
 
 	// Ghi vùng dữ liệu của tile (luôn phủ đủ ARRAY_ROWS hàng / ARRAY_COLS cột và thêm
 	// 4 ô rác ở cuối, để phát hiện DUT dùng hàng/cột không active hoặc đọc lố), rồi swap.
+	// Số byte bị bỏ qua trước phần tử j của cửa sổ
+	function integer split(input integer j);
+		split = (row_skip == 0) ? 0 : (j / row_len) * row_skip;
+	endfunction
+
 	task fill_and_swap(input integer ib, input integer wb, input integer k, input integer step, input integer mode);
 		integer a, x_end, w_end;
 		begin
 			if (o_ifmap_write_bank !== ~x_rd_bank || o_wgt_write_bank !== ~w_rd_bank)
 				fail("write bank cua DUT khac mo hinh");
-			x_end = ib + (ARRAY_ROWS - 1) * step + k + 4;
+			x_end = ib + (ARRAY_ROWS - 1) * step + k + split(k - 1) + 4;
 			w_end = wb + ARRAY_COLS * k + 4;
 			if (x_end > MEM_DEPTH) x_end = MEM_DEPTH;
 			if (w_end > MEM_DEPTH) w_end = MEM_DEPTH;
@@ -300,7 +320,7 @@ module tb_conv1d_tile_corner_unit #(
 					if (PRELOAD_BIAS && r < ar && c < ac) acc = bias_mem[bias_base + c];
 					if (r < ar && c < ac)
 						for (j = 0; j < k; j = j + 1) begin
-							xa = ib + r * step + j;
+							xa = ib + r * step + j + split(j);
 							wa = wb + c * k + j;
 							xv = x_rd_bank ? xb1[xa] : xb0[xa];
 							wv = w_rd_bank ? wb1[wa] : wb0[wa];
@@ -473,9 +493,11 @@ module tb_conv1d_tile_corner_unit #(
 		run_tile(4, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0, 1);      // dữ liệu bank vẫn còn sau tile lỗi
 		report("C13 nhieu tile lien tiep, chay lai cung bank, xen tile loi");
 
-		fill_and_swap(0, 0, 8, 1, 0);
-		run_tile(8, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0, 100000); // giữ start qua cả lúc done
-		report("C14 giu i_start muc 1 suot tile: chi chay 1 lan");
+		if (!STREAM) begin   // chạy liên tiếp: i_start là xung, giữ mức 1 nghĩa là còn tile nữa
+			fill_and_swap(0, 0, 8, 1, 0);
+			run_tile(8, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0, 100000); // giữ start qua cả lúc done
+			report("C14 giu i_start muc 1 suot tile: chi chay 1 lan");
+		end
 
 		// reset giữa chừng: trong lúc load, rồi trong lúc compute
 		fill_and_swap(0, 0, FEEDER_DEPTH, 1, 0);
@@ -497,7 +519,7 @@ module tb_conv1d_tile_corner_unit #(
 		fill_and_swap(0, 0, 6, 1, 0);
 		i_k_len = 6; i_window_step = 1; i_active_rows = 3; i_active_cols = 3;
 		i_start = 1'b1; @(negedge i_clk); i_start = 1'b0;
-		while (o_core_state_dbg != 3'd6) @(negedge i_clk);   // core S_PRE_WAIT
+		while (o_core_state_dbg != (STREAM ? 3'd2 : 3'd6)) @(negedge i_clk);   // core S_PRE_WAIT; chạy liên tiếp không có preload nên lấy S_COMPUTE
 		do_reset;
 		tile(5, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0);
 		report("C18 reset giua luc preload roi chay tiep");
@@ -530,6 +552,21 @@ module tb_conv1d_tile_corner_unit #(
 			tile(k, st, ar, ac, ib, wb, 0);
 		end
 		report("C17 cau hinh ngau nhien");
+
+		// Dilation: cửa sổ gồm nhiều đoạn Cin byte, giữa hai đoạn bỏ qua (d-1)*Cin byte
+		for (i = 0; i < 2*N_RANDOM; i = i + 1) begin
+			row_len = rnd_range(1, (FEEDER_DEPTH < 64) ? FEEDER_DEPTH/2 : 32);
+			k = row_len * rnd_range(2, 7);
+			row_skip = row_len * rnd_range(1, 7);
+			while (k > FEEDER_DEPTH || k * ((row_len + dut.RD_BYTES - 1)/dut.RD_BYTES) > row_len * (FEEDER_DEPTH/4)) k = k - row_len;
+			st = row_len * rnd_range(1, 2);
+			ib = rnd_range(0, 9);
+			wb = rnd_range(0, 9);
+			if (ib + (ARRAY_ROWS - 1)*st + k + split(k - 1) + 4 < MEM_DEPTH)
+				tile(k, st, rnd_range(1, ARRAY_ROWS), rnd_range(1, ARRAY_COLS), ib, wb, 0);
+		end
+		row_len = 0; row_skip = 0;
+		report("C20 cua so chia doan (dilation) ngau nhien");
 
 		$display("D=%0d bias=%0d: %0d loi, %0d lan doc bias", FEEDER_DEPTH, PRELOAD_BIAS, errors, bias_reads);
 		o_errors = errors;

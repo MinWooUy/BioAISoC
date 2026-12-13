@@ -18,8 +18,11 @@
                                                                     base 0..COUT_MAX-1: shift requant (SO)
                                                                     base COUT_MAX..: shift "truoc" SG (row_combine)
     0x0C SWAP        flags:u8 (bit0 x, bit1 w)        -> ACK
-    0x0D CONFIG      out_len, cout, k_len, window_step:u16, pool, gap, pad_next:u8 [, flags:u8 [, w_base, b_base:u16]]
-                     (11 / 12 / 16 byte) -> ACK
+    0x0D CONFIG      out_len, cout, k_len, window_step:u16, pool, gap, pad_next:u8 [, flags:u8 [, w_base, b_base:u16
+                     [, row_len, row_skip:u16]]]  (11 / 12 / 16 / 20 byte) -> ACK
+                       row_len, row_skip (thieu = 0): dilation d -> row_len = Cin, row_skip = (d-1)*Cin, k_len la boi
+                       cua row_len. row_skip = 0: cua so lien nhau, row_len khong dung.
+                       row_skip != 0 ma row_len = 0, hoac mot cua so khong vua FIFO cua lan -> NACK 2
                        w_base: dia chi goc trong so cua layer trong bank DOC weight (thieu = 0);
                        b_base: dia chi goc bias trong bias RAM (BIAS_DEPTH muc, thieu = 0).
                        Nho do ca mo hinh nam san trong 2 bank weight + bias RAM, nap mot lan.
@@ -39,7 +42,7 @@
     0x14 GET_RESULT  result_type:u8                   -> RESULT ket qua cuoi
 
     0x15 INFO        Rỗng                             -> RESULT 22 byte (phần cứng tự khai báo cấu hình)
-                       [0] version=2  [1] ARRAY_ROWS  [2] ARRAY_COLS  [3] features (bit5 pool dung so hang chan lon nhat, bit4 w_base/b_base, bit0 out_int32,
+                       [0] version=2  [1] ARRAY_ROWS  [2] ARRAY_COLS  [3] features (bit6 dilation (CONFIG 20 byte), bit5 pool dung so hang chan lon nhat, bit4 w_base/b_base, bit0 out_int32,
                        bit1 argmax, bit2 row_combine, bit3 gap_in)
                        [4..7] CLK_FREQ u32  [8..11] BAUD_RATE u32
                        [12..13] IFMAP_MEM_DEPTH  [14..15] WGT_MEM_DEPTH  [16..17] FEEDER_DEPTH
@@ -60,7 +63,9 @@ module layer_cmd_controller#(
   parameter COUT_MAX = 64,
   parameter BIAS_DEPTH = 256,     // bias RAM: du cho bias cua MOI layer o dia chi rieng (b_base)
   parameter ADDR_W = 16,
-  parameter CFG_W = 16
+  parameter CFG_W = 16,
+  // phai giong conv1d_tile_top: mot tu FIFO cua lan = RD_BYTES byte, moi FIFO FEEDER_DEPTH/4 tu
+  parameter RD_BYTES = (ARRAY_ROWS <= 4 && ARRAY_COLS <= 4) ? 4 : (ARRAY_ROWS <= 8 && ARRAY_COLS <= 8) ? 8 : 16
 )(  
   input wire i_clk, i_reset,
 
@@ -106,6 +111,8 @@ module layer_cmd_controller#(
   output reg [3:0] o_flags,
   output reg [ADDR_W-1:0] o_w_base,  // dia chi goc trong so cua layer trong bank DOC (CONFIG 16 byte)
   output reg [CFG_W-1:0] o_b_base,   // dia chi goc bias cua layer trong bias RAM
+  output reg [CFG_W-1:0] o_row_len,  // dilation, xem conv1d_layer_top (CONFIG 20 byte)
+  output reg [ADDR_W-1:0] o_row_skip,
 
   input wire [15:0] i_gap_rd_data,
   output wire [CFG_W-1:0] o_gap_rd_idx,
@@ -137,7 +144,7 @@ module layer_cmd_controller#(
 
   // Thông tin phần cứng (do tham số synthesis quyết định) cho lệnh INFO
   localparam [7:0]  INFO_VERSION = 8'd2;
-  localparam [7:0]  INFO_FEATURES = 8'h3F; // out_int32 | argmax | row_combine | gap_in | w_base/b_base | pool even rows
+  localparam [7:0]  INFO_FEATURES = 8'h7F; // dilation | out_int32 | argmax | row_combine | gap_in | w_base/b_base | pool even rows
   localparam [7:0]  INFO_ROWS = ARRAY_ROWS;
   localparam [7:0]  INFO_COLS = ARRAY_COLS;
   localparam [31:0] INFO_CLK = CLK_FREQ;
@@ -183,8 +190,15 @@ module layer_cmd_controller#(
   // Byte co thu 12 cua CONFIG (khong gui = 0, giu tuong thich host cu)
   wire [7:0] cfg_flags = (i_rx_length >= 12) ? i_rx_payload[95:88] : 8'd0;
   // Byte 13..16 cua CONFIG: w_base, b_base (khong gui = 0: moi layer doc trong so / bias tu dau)
-  wire [15:0] cfg_w_base = (i_rx_length == 16) ? i_rx_payload[111:96] : 16'd0;
-  wire [15:0] cfg_b_base = (i_rx_length == 16) ? i_rx_payload[127:112] : 16'd0;
+  wire [15:0] cfg_w_base = (i_rx_length >= 16) ? i_rx_payload[111:96] : 16'd0;
+  wire [15:0] cfg_b_base = (i_rx_length >= 16) ? i_rx_payload[127:112] : 16'd0;
+  // Byte 17..20 cua CONFIG: row_len, row_skip (khong gui = 0: khong dilation)
+  wire [15:0] cfg_row_len = (i_rx_length == 20) ? i_rx_payload[143:128] : 16'd0;
+  wire [15:0] cfg_row_skip = (i_rx_length == 20) ? i_rx_payload[159:144] : 16'd0;
+  // Moi hang cua cua so chiem ceil(row_len/RD_BYTES) tu FIFO, ca cua so (k_len/row_len hang) phai vua mot FIFO
+  wire [15:0] cfg_row_words = (cfg_row_len + RD_BYTES - 1) / RD_BYTES;
+  wire cfg_row_bad = (cfg_row_skip != 0) && (cfg_row_len == 0 || cfg_row_len > cfg_k
+                   || {16'd0, cfg_k} * cfg_row_words > {16'd0, cfg_row_len} * (FEEDER_DEPTH/4));
   wire cfg_base_bad = ({16'd0, cfg_w_base} + cfg_cout * cfg_k) > WGT_MEM_DEPTH
                    || ({1'b0, cfg_b_base} + cfg_cout) > BIAS_DEPTH;
   wire cf_i32 = cfg_flags[0], cf_am = cfg_flags[1], cf_rc = cfg_flags[2], cf_gin = cfg_flags[3];
@@ -252,6 +266,8 @@ module layer_cmd_controller#(
       o_flags <= 0;
       o_w_base <= 0;
       o_b_base <= 0;
+      o_row_len <= 0;
+      o_row_skip <= 0;
     end else begin
       o_tx_start <= 0;
 
@@ -328,7 +344,7 @@ module layer_cmd_controller#(
               end
 
               C_CONFIG: begin
-                if((i_rx_length != 11 && i_rx_length != 12 && i_rx_length != 16) || cfg_base_bad || cfg_out_len == 0 || cfg_cout == 0 || cfg_cout > COUT_MAX || cfg_k == 0 || cfg_k > FEEDER_DEPTH || cfg_step == 0 || cfg_pool > 1 || cfg_gap > 1 || (cfg_pool == 1 && cfg_out_len[0]) || cfg_flags_bad) begin
+                if((i_rx_length != 11 && i_rx_length != 12 && i_rx_length != 16 && i_rx_length != 20) || cfg_base_bad || cfg_row_bad || cfg_out_len == 0 || cfg_cout == 0 || cfg_cout > COUT_MAX || cfg_k == 0 || cfg_k > FEEDER_DEPTH || cfg_step == 0 || cfg_pool > 1 || cfg_gap > 1 || (cfg_pool == 1 && cfg_out_len[0]) || cfg_flags_bad) begin
                   o_tx_cmd <= 8'h81;
                   o_tx_payload[15:8] <= 2;
                 end else if(i_layer_busy) begin
@@ -345,6 +361,8 @@ module layer_cmd_controller#(
                   o_flags <= cfg_flags[3:0];
                   o_w_base <= cfg_w_base[ADDR_W-1:0];
                   o_b_base <= cfg_b_base[CFG_W-1:0];
+                  o_row_len <= cfg_row_len[CFG_W-1:0];
+                  o_row_skip <= cfg_row_skip[ADDR_W-1:0];
                   configured <= 1;
                 end
               end

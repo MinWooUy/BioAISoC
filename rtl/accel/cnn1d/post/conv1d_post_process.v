@@ -56,17 +56,21 @@ module conv1d_post_process #(
     reg [COL_W-1:0] cols_q;
     wire [COLS*8-1:0] q_bus;
     assign o_busy = busy;
+    wire [IDX_W-1:0] row_next = busy ? row_q + 1'b1 : {IDX_W{1'b0}};
 
     genvar gc;
     generate for (gc = 0; gc < COLS; gc = gc + 1) begin : g_col
-        reg [31:0] acc_sel;
+        // acc_q nap truoc gia tri cua hang se luong tu hoa o chu ky sau: tach bo chon hang
+        // khoi duong dich / lam tron / kep, so chu ky khong doi.
+        reg [31:0] acc_sel, acc_q;
         integer rr;
         always @* begin
             acc_sel = 32'd0;
             for (rr = 0; rr < ROWS; rr = rr + 1)
-                if (row_q == rr) acc_sel = i_tile[(rr*COLS+gc)*32 +: 32];
+                if (row_next == rr) acc_sel = i_tile[(rr*COLS+gc)*32 +: 32];
         end
-        assign q_bus[gc*8 +: 8] = quantize(acc_sel, shift_q[gc*8 +: 8], relu_q);
+        always @(posedge i_clk) acc_q <= acc_sel;
+        assign q_bus[gc*8 +: 8] = quantize(acc_q, shift_q[gc*8 +: 8], relu_q);
     end endgenerate
 
     integer r, c;

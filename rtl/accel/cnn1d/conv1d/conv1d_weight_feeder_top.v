@@ -7,6 +7,7 @@ module conv1d_weight_feeder_top#(
 	parameter ARRAY_COLS = 3,
 	
 	parameter DEPTH = 16,
+	parameter RD_BYTES = 1, // số phần tử mỗi lần đọc SRAM
 	parameter K_W = 16,
 	
 	parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS+1)
@@ -37,7 +38,7 @@ module conv1d_weight_feeder_top#(
 	output wire o_sram_rd_en,
 	output wire [ADDR_W-1:0] o_sram_rd_addr,
 	
-	input wire signed [DATA_W-1:0] i_sram_rd_data,
+	input wire signed [RD_BYTES*DATA_W-1:0] i_sram_rd_data,
 	input wire i_sram_rd_valid,
 	
 	// Feed control
@@ -60,7 +61,7 @@ module conv1d_weight_feeder_top#(
 
 	// Loader --> weight feeder
 	wire [ARRAY_COLS-1:0] loader_wr_en;
-	wire signed [ARRAY_COLS*DATA_W-1:0] loader_wr_data;
+	wire signed [ARRAY_COLS*RD_BYTES*DATA_W-1:0] loader_wr_data;
 
 	// Weight feeder --> loader: cờ full từng lane (backpressure)
 	wire [ARRAY_COLS-1:0] feeder_mem_full;
@@ -85,7 +86,8 @@ module conv1d_weight_feeder_top#(
     // Cout2 -> FIFO col2
 	 
 	conv1d_weight_loader #(
-		.DATA_W(DATA_W),
+		.DATA_W(RD_BYTES*DATA_W),
+      .RD_BYTES(RD_BYTES),
       .ADDR_W(ADDR_W),
       .CFG_W(CFG_W),
       .ARRAY_COLS(ARRAY_COLS),
@@ -121,6 +123,7 @@ module conv1d_weight_feeder_top#(
 	// Weight Feeder: FIFO -> lockstep pop -> column skew -> valid/first/last -> SA
 	weight_feeder #(
 		.DATA_W(DATA_W),
+      .RD_BYTES(RD_BYTES),
       .DEPTH(DEPTH),
       .K_W(K_W),
 

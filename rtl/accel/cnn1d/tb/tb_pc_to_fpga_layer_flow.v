@@ -167,9 +167,9 @@ module tb_pc_to_fpga_layer_flow;
             request_payload[0] = 0; request_payload[1] = 0;
             request_payload[2] = 1; request_payload[3] = 2; request_payload[4] = 3;
             exchange(8'h08, 5, 8'h80, 2, 0, 0);
-            if (dut.u_core.u_layer.u_tile.u_ifmap_mem.u_bank1.mem[0] !== 1 ||
-                dut.u_core.u_layer.u_tile.u_ifmap_mem.u_bank1.mem[1] !== 2 ||
-                dut.u_core.u_layer.u_tile.u_ifmap_mem.u_bank1.mem[2] !== 3)
+            if (dut.u_core.u_layer.u_tile.g_ifmap_byte[0].u_ifmap_mem.u_bank1.mem[0] !== 1 ||
+                dut.u_core.u_layer.u_tile.g_ifmap_byte[1].u_ifmap_mem.u_bank1.mem[0] !== 2 ||
+                dut.u_core.u_layer.u_tile.g_ifmap_byte[2].u_ifmap_mem.u_bank1.mem[0] !== 3)
                 $fatal(1, "WRITE_X bytes are not in IFMap staging bank");
         end
     endtask
@@ -179,9 +179,9 @@ module tb_pc_to_fpga_layer_flow;
             request_payload[0] = 0; request_payload[1] = 0;
             request_payload[2] = 4; request_payload[3] = 5; request_payload[4] = 6;
             exchange(8'h09, 5, 8'h80, 2, 0, 0);
-            if (dut.u_core.u_layer.u_tile.u_wgt_mem.u_bank1.mem[0] !== 4 ||
-                dut.u_core.u_layer.u_tile.u_wgt_mem.u_bank1.mem[1] !== 5 ||
-                dut.u_core.u_layer.u_tile.u_wgt_mem.u_bank1.mem[2] !== 6)
+            if (dut.u_core.u_layer.u_tile.g_wgt_byte[0].u_wgt_mem.u_bank1.mem[0] !== 4 ||
+                dut.u_core.u_layer.u_tile.g_wgt_byte[1].u_wgt_mem.u_bank1.mem[0] !== 5 ||
+                dut.u_core.u_layer.u_tile.g_wgt_byte[2].u_wgt_mem.u_bank1.mem[0] !== 6)
                 $fatal(1, "WRITE_W bytes are not in Weight staging bank");
         end
     endtask
@@ -233,8 +233,8 @@ module tb_pc_to_fpga_layer_flow;
         // CMD 0x0C flips IFMap and Weight staging banks into read ownership.
         request_payload[0]=3;
         exchange(8'h0c, 1, 8'h80, 2, 0, 0);
-        if (dut.u_core.u_layer.u_tile.u_ifmap_mem.read_bank_q !== 1'b1 ||
-            dut.u_core.u_layer.u_tile.u_wgt_mem.read_bank_q !== 1'b1)
+        if (dut.u_core.u_layer.u_tile.o_ifmap_read_bank !== 1'b1 ||
+            dut.u_core.u_layer.u_tile.o_wgt_read_bank !== 1'b1)
             $fatal(1, "SWAP did not select the loaded banks");
         if (x_write_count != 3 || w_write_count != 3)
             $fatal(1, "unexpected write counts x=%0d w=%0d", x_write_count, w_write_count);
@@ -251,7 +251,7 @@ module tb_pc_to_fpga_layer_flow;
         if (response_payload[0] !== 0) $fatal(1, "RUN reported layer error=%02h", response_payload[0]);
         cycles = {response_payload[4], response_payload[3], response_payload[2], response_payload[1]};
         if (cycles == 0) $fatal(1, "RUN returned zero cycles");
-        if (dut.u_core.u_layer.u_tile.u_ifmap_mem.read_bank_q !== 1'b0)
+        if (dut.u_core.u_layer.u_tile.o_ifmap_read_bank !== 1'b0)
             $fatal(1, "layer output bank did not become the read bank");
 
         // CMD 0x10 reads the post-processed output feature map from the new read bank.
