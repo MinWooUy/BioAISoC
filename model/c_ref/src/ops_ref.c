@@ -81,8 +81,11 @@ void run_layer_ref(
       const int8_t* w_row = &L->weights[o * L->k_len];
       int64_t acc = (int64_t)L->bias[o];
 
-      for(int k = 0; k < L->k_len; k++)
-        acc += (int64_t)w_row[k] * (int64_t)x_win[k];
+      for(int j = 0; j < L->kw; j++){
+        const int8_t* x_row = &x_win[j * L->dilation * L->cin];
+        for(int i = 0; i < L->cin; i++)
+          acc += (int64_t)w_row[j * L->cin + i] * (int64_t)x_row[i];
+      }
 
       int8_t y = hw_relu_clamp_i8(hw_rshift_round(acc, L->shift[o]));
 

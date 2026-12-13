@@ -11,6 +11,8 @@
 
   MEMORY LAYOUT:
     - FMap: Channel-last x[t][c], đã được đệm sẵn 'pad_next' hàng 0 ở hai đầu cho layer tiếp theo
+    - Dilation d: hàng thứ j của kernel đọc X[t + j*d]. d = 1 là kernel liền. Weight không đổi bố trí.
+      Đệm 'same' ở mỗi đầu = d * (Kw - 1) / 2, nên pad_next của layer trước tính theo d và Kw của layer sau.
     - Weight: [Cout][K] với K = j x Cin + i (Chuyển vị từ [Cout][Cin][Kw] trong weights.h sang [Cout][Kw][Cin] rồi trải phẳng)
     - FC dùng chung mảng PE với CONV1D bằng cách đặng 'Kw = 1' và window_step = Cin.
 
@@ -106,6 +108,7 @@ typedef struct
   uint16_t cout;    // Số kênh đầu ra
   uint16_t cin;     // Số kênh đầu vào (window_step)
   uint16_t kw;      // Kích thước kernel (FC có Kw = 1)
+  uint8_t dilation; // Khoảng cách giữa hai hàng của kernel, >= 1 (1 = kernel liền, FC = 1)
   uint16_t k_len;   // Kw * Cin
   uint8_t pool;     // 1: MaxPool stride 2; 0: Không pool
   uint8_t gap;      // 1: Tích lũy GAP (uint16_t); 0: không

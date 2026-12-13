@@ -7,6 +7,29 @@ static uint32_t ceil_div(uint32_t a, uint32_t b){
 	return (a + b - 1) / b;
 }
 
+// Số M9K Quartus dùng cho mạch trễ của hai feeder (feed_lane.v, feed_delay.v).
+// Lane d trễ d chu kỳ: ống điều khiển (valid, first, last: 3 bit) dài d + 1 thanh ghi, ống dữ liệu (8 bit) dài d.
+// Quartus gộp mọi ống cùng độ dài thành một altshift_taps chiếm 1 M9K; ống quá nhỏ thì để lại trong LE.
+// Ngưỡng: độ dài 2 không gộp, dài 3 có gộp; 24 bit không, 42 bit có (4 bản build). Giữa 24 và 42 bit chưa có bản
+// build nào; 32 là giá trị chọn, chỉ ảnh hưởng 1 block ở 5x5, 6x6 và các mảng có cạnh 9.
+static const uint32_t SHIFT_MIN_LEN = 3;
+static const uint32_t SHIFT_MIN_BITS = 32;
+
+static uint32_t skew_blocks(uint32_t rows, uint32_t cols){
+	const uint32_t lanes[2] = {rows, cols};
+	uint32_t longest = rows > cols ? rows : cols;
+	uint32_t n = 0;
+	for(uint32_t len = SHIFT_MIN_LEN; len <= longest; len++){
+		uint32_t width = 0;
+		for(int f = 0; f < 2; f++){
+			if(len <= lanes[f]) width += 3;   // ống điều khiển của lane len - 1
+			if(len < lanes[f])  width += 8;   // ống dữ liệu của lane len
+		}
+		if(width * len >= SHIFT_MIN_BITS) n++;
+	}
+	return n;
+}
+
 // Vùng đầu vào trong bank IFMAP (byte). Bộ sinh địa chỉ đọc addr = t*Cin + k với
 // t < out_len, k < Kw*Cin (conv1d_address_generating), nên cần (out_len + Kw - 1) * Cin byte.
 // fc1 (F_GAP_IN) đọc 3 hàng do L_GPACK ghi: cùng công thức với out_len = 3, Kw = 1.
@@ -166,8 +189,9 @@ TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw,
 		           + 2 * ceil_div(hw->wgt_depth, blk_bytes)                       // 2 bank weight
 		           + ceil_div((uint32_t)hw->bias_depth * 4, blk_bytes)            // bias 32 bit
 		           + (hw->pe_rows + hw->pe_cols) * ceil_div(hw->feeder_depth, blk_bytes); // FIFO mỗi lane feeder
-		uint32_t skew_rows = hw->pe_rows > 2 ? hw->pe_rows - 2u : 0u;
-		tot.est_bram_blocks = n + (uint32_t)ceil(cost->bram_misc_blocks + cost->bram_skew_per_row * skew_rows);
+		// shift_mem thêm 1 M9K cho cổng đọc của cột 0. Đo: C = 3, 5, 7 có; C = 8 không. C khác: tính theo trường hợp nhiều hơn
+		uint32_t shift_port = (hw->pe_cols == 8) ? 0u : 1u;
+		tot.est_bram_blocks = n + (uint32_t)ceil(cost->bram_misc_blocks) + shift_port + skew_blocks(hw->pe_rows, hw->pe_cols);
 	}
 
 	// Công suất (mW): tĩnh + I/O + động theo số PE, tỉ lệ với tần số (hệ số lấy tại f_ref)
@@ -178,4 +202,72 @@ TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw,
 	tot.energy_uj = tot.avg_power_mw * tot.latency_ms;
 
 	return tot;
+}
+
+// Diện tích và năng lượng ASIC. Ô nào dùng hệ số NOT_MEASURED thì kết quả cũng là NOT_MEASURED.
+AsicPPA eval_asic(const LayerConfig* layers, int n_layers, const HwParams* hw, const TotalPPA* x, const AsicCost* a, double n_ff){
+	const double PJ_TO_UJ = 1e-6;
+	const double NW_MS_TO_UJ = 1e-6;      // 1 nW * 1 ms = 1 pJ
+	const double UM2_TO_MM2 = 1e-6;
+	AsicPPA y = {};
+	uint32_t pes = (uint32_t)hw->pe_rows * hw->pe_cols;
+	uint32_t lanes = (uint32_t)hw->pe_rows + hw->pe_cols;
+
+	// Số macro: ifmap và weight 2 bank, bias 32 bit, FIFO gom macro_lanes lane vào 1 macro
+	uint32_t fifo_macros = ceil_div(hw->pe_rows, a->macro_lanes) + ceil_div(hw->pe_cols, a->macro_lanes);
+	uint32_t fifo_deep = ceil_div(hw->feeder_depth * a->macro_lanes, a->macro_bytes);
+	y.n_macro = 2 * ceil_div(hw->ifmap_depth, a->macro_bytes)
+	          + 2 * ceil_div(hw->wgt_depth, a->macro_bytes)
+	          + ceil_div((uint32_t)hw->bias_depth * 4, a->macro_bytes)
+	          + fifo_macros * fifo_deep;
+
+	// Số lần truy cập macro. RTL đọc và ghi từng byte, riêng bias đọc cả từ 32 bit.
+	// Mỗi byte nạp được ghi 1 lần vào FIFO; mỗi bước k đọc mọi macro FIFO có lane đang dùng.
+	for(int i = 0; i < n_layers; i++){
+		LayerPlan plan = plan_layer(&layers[i], hw);
+		for(uint32_t j = 0; j < plan.n_shapes; j++){
+			const TileShape* s = &plan.shapes[j];
+			uint64_t steps = (uint64_t)s->count * s->k;
+			uint64_t loaded = steps * (s->ru + s->cu);
+			y.sram_rd += loaded + (uint64_t)s->count * s->cu;
+			y.fifo_wr += loaded;
+			y.fifo_rd += steps * (ceil_div(s->ru, a->macro_lanes) + ceil_div(s->cu, a->macro_lanes));
+		}
+	}
+	y.sram_wr = x->sram_wr_bytes;
+	uint64_t busy = y.sram_rd + y.sram_wr + y.fifo_rd + y.fifo_wr;
+	uint64_t idle = x->total_cycles * y.n_macro - busy;   // số (macro x chu kỳ) không truy cập
+
+	y.area_macro_mm2 = y.n_macro * a->macro_area_um2 * UM2_TO_MM2;
+	y.area_logic_mm2 = (a->a0_um2 + a->a1_um2 * pes + a->a2_um2 * lanes) * UM2_TO_MM2;
+	y.area_mm2 = y.area_macro_mm2 + y.area_logic_mm2;
+
+	double ff_cycles = n_ff * (double)x->total_cycles;
+	y.e_sram_uj = (y.sram_rd * a->e_rd_pj + y.sram_wr * a->e_wr_pj) * PJ_TO_UJ;
+	y.e_fifo_uj = (y.fifo_rd * a->e_rd_pj + y.fifo_wr * a->e_wr_pj) * PJ_TO_UJ;
+	y.e_idle_uj = idle * a->e_idle_pj * PJ_TO_UJ;
+	y.e_sram_leak_uj = y.n_macro * a->macro_leak_nw * x->latency_ms * NW_MS_TO_UJ;
+	y.e_ff_pin_uj = ff_cycles * a->e_ff_pin_pj * PJ_TO_UJ;
+	y.e_mac_uj = (double)x->total_macs * a->e_mac_pj * PJ_TO_UJ;
+	y.e_ck_uj = ff_cycles * a->e_ck_pj * PJ_TO_UJ;
+	y.e_logic_leak_uj = a->logic_leak_nw * x->latency_ms * NW_MS_TO_UJ;
+
+	y.energy_uj = y.e_sram_uj + y.e_fifo_uj + y.e_idle_uj + y.e_sram_leak_uj + y.e_mac_uj + y.e_ck_uj + y.e_logic_leak_uj;
+	y.avg_power_mw = x->latency_ms > 0.0 ? y.energy_uj / x->latency_ms : NOT_MEASURED;
+
+	// Cận dưới: cộng các ô đã có số. Chưa có e_ck đầy đủ thì tạm lấy phần chân CLK.
+	double clock_uj = has_value(y.e_ck_uj) ? y.e_ck_uj : y.e_ff_pin_uj;
+	const double parts[] = {
+		y.e_sram_uj, 
+		y.e_fifo_uj, 
+		y.e_idle_uj, 
+		y.e_sram_leak_uj, 
+		y.e_mac_uj, 
+		clock_uj, 
+		y.e_logic_leak_uj
+	};
+	for(double part : parts){
+		if(has_value(part)) y.e_known_uj += part;
+	}
+	return y;
 }

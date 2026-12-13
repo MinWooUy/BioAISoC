@@ -78,7 +78,8 @@ static void print_keys(const TimingProfile* p, TblFormat fmt){
 }
 
 // 0 = chưa đo. Nguồn: board 7x7/6x8/3x3, tb_tile_timing LAST_LAYER=3 (4x4, 8x4),
-// tb_fc_layers (FC 3x3, 4x4, 8x4). tot = tổng 6 layer đo trên board.
+// tb_fc_layers (FC 3x3, 4x4, 8x4, 6x5). tot = tổng 6 layer đo trên board.
+// 6x5: mô phỏng dừng giữa conv3 (39/104 ô, từng ô lệch 0 chu kỳ) nên ô conv3 để 0.
 typedef struct { 
 	uint8_t r, c; 
 	uint64_t cyc[MODEL_NUM_LAYERS]; 
@@ -91,6 +92,7 @@ static const Ref REFS[] = {
 	{8, 4, {22929, 141669, 171877, 164117, 3442, 223}, 0,       "tb_tile_timing (conv) + tb_fc_layers (FC)"},
 	{3, 3, {0, 0, 0, 0, 3755, 274},                    1097565, "board (tong) + tb_fc_layers (FC)"},
 	{6, 8, {0, 0, 0, 0, 0, 0},                         347003,  "board (tong)"},
+	{6, 5, {25269, 130149, 143173, 0, 3396, 221},      0,       "tb_tile_timing (conv0-2) + tb_fc_layers (FC)"},
 };
 
 static const Ref* find_ref(uint8_t r, uint8_t c){

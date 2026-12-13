@@ -7,17 +7,17 @@ Ghi nhận các mốc hoàn thành, kết quả kiểm chứng và các lỗi k�
 ```
 model/
   common/            dùng chung, không phụ thuộc model cụ thể
-    include/debug.h        macro kiểm chứng trung gian, bật bằng -DDBG (cần hw_contract.h)
+    include/debug.h        macro kiểm chứng trung gian (main.c không còn dùng từ 2026-12-13)
     include/table_print.h  in bảng TEXT / Markdown / CSV từ một khai báo cột
     src/table_print.cpp
   c_ref/             golden C bit-exact: hw_contract.h, ops_ref.c, main.c
-  ecg/generated/     model_weights.h, model_graph.h (sinh bởi scripts/gen_c_model.py)
+  ecg/generated/, ppg/generated/   model_weights.h, model_graph.h (sinh bởi scripts/gen_c_model.py)
   perf/              mô hình hiệu năng
     tile_planner.*         chia ô giống RTL (conv1d_layer_top/controller, fmap_writer)
     timing_model.*         chu kỳ theo pha của ô (8 pha + xs cho FC), hệ số trong TimingProfile (PROFILE_RTL_V1)
-    ppa_types.h, estimator.h   CostTable (chứa TimingProfile), LayerMetrics, TotalPPA; API eval_layer / eval_model
-    analytical_model.cpp   check_layer_fit + eval_layer / eval_model (dùng tile_planner + timing_model)
-    main_eval.cpp          quét mảng x tần số theo ràng buộc, chọn WINNER, dashboard + chi tiết layer + SUMMARY; scripts/run_perf.sh
+    ppa_types.h, estimator.h   CostTable (chứa TimingProfile), AsicCost, LayerMetrics, TotalPPA, AsicPPA; API eval_layer / eval_model / eval_asic
+    analytical_model.cpp   check_layer_fit + eval_layer / eval_model (dùng tile_planner + timing_model) + eval_asic (sky130)
+    main_eval.cpp          bảng số đo (FPGA_BUILDS, FPGA_COST, ASIC_FF, ASIC_COST); quét mảng x tần số theo ràng buộc, chọn WINNER, dashboard + chi tiết layer + SUMMARY; scripts/run_perf.sh
     hw_presets.h           đang trống (dự kiến gom HwParams mẫu)
   test/              run_timing.cpp (kiểm chứng với số đo, dùng chung eval_layer), test_tile_planner.cpp
   scripts/           gen_c_model.py
@@ -32,10 +32,12 @@ export PATH="/c/msys64/ucrt64/bin:$PATH"   # thiếu dòng này g++ thoát mã 1
 
 # Golden C: lấy W1 về ml/export/ecg_seminar/ (một lần, không commit), build, chạy -> RESULT: PASS
 # SEMINAR_ROOT=<repo seminar> bash scripts/fetch_seminar_export.sh
-g++ -O2 -DDBG -Imodel/c_ref/include -Imodel/common/include -Imodel/ecg/generated \
-    model/c_ref/src/ops_ref.c model/c_ref/src/main.c -o build/sim_ecg.exe && ./build/sim_ecg.exe
-# ./build/sim_ecg.exe ml/export/<model khác>/golden          # bộ golden khác
-# python model/scripts/gen_c_model.py [--export ml/export/<tên>]   # sinh lại model/ecg/generated/ (chạy trước khi thêm MSYS2 vào PATH)
+# Golden phải cùng bộ với model/ecg/generated/; khác bộ thì RESULT: FAIL
+g++ -O2 -Imodel/c_ref/include -Imodel/ecg/generated \
+    model/c_ref/src/ops_ref.c model/c_ref/src/main.c -o build/sim_ecg.exe && ./build/sim_ecg.exe ml/export/<tên>/golden
+# ./build/sim_ecg.exe ml/export/<tên>/golden <đoạn> ...            # mọi mẫu của các đoạn được liệt kê
+# python model/scripts/gen_c_model.py [--model ppg] [--export ml/export/<tên>]   # sinh lại model/<ecg|ppg>/generated/ (chạy trước khi thêm MSYS2 vào PATH)
+# Với PPG: đổi -Imodel/ecg/generated thành -Imodel/ppg/generated
 
 # Mô hình thời gian mới
 bash scripts/run_timing.sh                                         # 7x7, so với số đo
@@ -46,8 +48,9 @@ bash scripts/run_timing.sh --set post_c=2                          # đổi hệ
 bash scripts/run_timing.sh --array 7x7 --detail --format md > build/timing_7x7.md
 bash scripts/run_timing.sh --sweep --array 3x3,7x7 --format csv > build/sweep.csv
 
-# Đánh giá PPA và quét DSE (chi tiết 4x8 + bảng 1x1..9x9 có cột Fit)
+# Đánh giá PPA và quét DSE (mảng 1x1..9x9, chi tiết của WINNER)
 bash scripts/run_perf.sh
+bash scripts/run_perf.sh --tech sky130                             # diện tích, năng lượng theo ASIC sky130
 bash scripts/run_perf.sh --format md  > build/perf_sweep.md
 bash scripts/run_perf.sh --format csv > build/perf_sweep.csv      # CSV: đủ ứng viên, cột check
 
@@ -62,6 +65,31 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 
 ---
 
+## 2026-12-12 (lần 2) — Hiệu chỉnh thêm cho DSE: mảng 6×5, M9K, Fmax theo mảng, `--tech sky130`
+
+### [Done] Những việc đã làm
+*   **Ô chưa có số đo in `chua do`:** `NOT_MEASURED` (NAN) và `has_value()` trong `ppa_types.h`. NAN lan qua mọi phép tính nên kết quả phụ thuộc ô trống cũng in `chua do`. `run_perf` liệt kê các ô này ở cuối SUMMARY, kèm việc đang chờ.
+*   **M9K:** thay `R − 2` bằng `skew_blocks(R, C)` và `shift_port`, theo cách Quartus gộp ống trễ của hai feeder (`docs/model/perf_model.md` mục 5.3). Bỏ hệ số `bram_skew_per_row`.
+*   **Fmax theo từng mảng** (bảng `FPGA_BUILDS`, build từ RTL trong repo): 7×7 49.80 (**không đạt 50 MHz**, thiếu 0.081 ns), 6×8 55.39, 6×5 54.85, 3×3 54.65 MHz. Mảng chưa build chỉ cho tới 50 MHz, cao hơn thì trượt `fmax?`. `--fmax` vẫn đặt được một giới hạn chung.
+*   **`--tech sky130`:** hàm `eval_asic`, hệ số `AsicCost` `[Y]`. Đã có năng lượng SRAM và diện tích (logic fit từ 3×3, 6×5, 7×7; kiểm ở 6×8 lệch −0.41 %, 8×4 lệch +1.23 %); Fmax và năng lượng của logic `chua do`.
+*   **Fit lại LE và P_dyn vectorless** từ 4 bản build của RTL trong repo (3×3, 6×5, 6×8, 7×7): LE = 13 855.8 + 484.374·PE (lệch ≤ 1.7 %), P_dyn = 90.8 + 2.511·PE mW (≤ 3.2 %). Cũ: 13 347 + 596.4·PE và 80.7 + 3.41·PE. P_dyn theo hoạt động chỉ ghi bên cạnh.
+*   **`REFS[]` của `run_timing`** thêm 6×5 (conv0..conv2, fc1, fc2).
+
+### [Verified] Kết quả kiểm chứng
+*   **6×5 so với RTL:** 684 ô conv khác nhau, từng pha và số byte ghi đều lệch 0; fc1 3 396, fc2 221 trùng. Phủ 80 % số chu kỳ; chưa phủ 65 ô cuối và `layer_close` của conv3.
+*   **M9K so với Quartus:** 3×3 50, 6×5 58, 6×8 62, 7×7 63, đều khớp.
+*   **`run_perf` mặc định sau khi fit lại:** 16/81 mảng đạt (thêm 6×9, 7×8, 8×7, 9×6 do LE giảm; đều trên 49 PE nên là ngoại suy). WINNER vẫn 6×5: 29 127 LE (58.5 %), 268.1 mW, 2 396.5 µJ. Min latency 8×7 6.653 ms (chưa đo); trong các mảng đã đo vẫn là 6×8.
+*   **`run_perf` trước và sau khi đổi công thức M9K, chưa fit lại:** mọi cột giữ nguyên trừ M9K (66/81 mảng đổi, từ −2 đến +6 block; tăng nhiều nhất ở mảng ít hàng nhiều cột vì công thức cũ bỏ sót feeder trọng số). WINNER vẫn 6×5 @ 50 MHz, 8.940 ms, 31 239 LE, 282.7 mW; 12/81 đạt.
+*   **sky130:** số macro, số lần đọc/ghi và năng lượng SRAM trùng tính tay độc lập ở 3×3, 6×5, 6×8, 7×7. 6×5: 15 macro, SRAM 1.765 mm² + logic 0.506 mm² = 2.271 mm²; SRAM 96.95 µJ, FIFO 120.20 µJ.
+*   `run_timing` và `test_tile_planner`: kết quả như cũ (6×5 có thêm cột số đo). Build không cảnh báo với `-Wall -Wextra`.
+
+### [Next] Việc tiếp theo
+*   [ ] Đo lại P_dyn theo hoạt động (VCD) trên 4 bản build từ RTL trong repo; số đang có thuộc bản build trước đó.
+*   [ ] Đưa 7×7 về đạt 50 MHz (đang thiếu 0.081 ns ở Slow 85 °C).
+*   [ ] sky130: Fmax, năng lượng MAC, xung nhịp, rò của logic.
+*   [ ] Công suất UART + bộ lệnh với ngõ vào rảnh; công suất trên board bằng USB power meter.
+*   [ ] Kiểm ngưỡng gộp ống trễ (đang chọn 32 bit, đo được giữa 24 và 42) khi có bản build 5×5 hoặc 6×6.
+
 ## 2026-12-12 — `run_perf` theo mẫu chọn cấu hình, hiệu chuẩn diện tích & công suất từ Quartus
 
 ### [Done] Những việc đã làm
@@ -72,8 +100,8 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 *   **Hiệu chuẩn `CostTable` từ Quartus 18.1** (3×3, 6×8, 7×7; chi tiết `docs/model/perf_model.md` mục 5.3):
     *   LE = 13 347 + 596.4·PE (cũ 1 800 + 120·PE); bộ nhân 9-bit = 8 cố định (cũ 1 DSP/PE).
     *   Công suất = 90.9 + 8.76 + (80.7 + 3.41·PE)·f/50 MHz mW; năng lượng = công suất × latency. Bỏ `e_mac_pj`, `e_sram_*`.
-    *   Số M9K đếm theo cấu trúc bộ nhớ RTL: 2 bank ifmap + 2 bank weight + bias + 3 RAM nhỏ + (R + C) FIFO feeder + (R − 2) trễ skew. Bỏ `bram_kb_per_block`.
-    *   Giới hạn mặc định: LE ≤ 44 784 (90 % chip), M9K ≤ 182, f ≤ 50.21 MHz (fmax nhỏ nhất).
+    *   Số M9K đếm theo cấu trúc bộ nhớ RTL: 2 bank ifmap + 2 bank weight + bias + 3 RAM nhỏ + (R + C) FIFO feeder + (R − 2) trễ skew (số hạng này đã thay ở lần 2). Bỏ `bram_kb_per_block`.
+    *   Giới hạn mặc định: LE ≤ 44 784 (90 % chip), M9K ≤ 182, f ≤ 50.21 MHz (fmax nhỏ nhất; từ lần 2 dùng Fmax theo mảng).
 *   **Tràn bank IFMAP:** `check_layer_fit` kiểm tra vùng vào `(out_len + Kw − 1)·cin` và vùng ra `(len_post + 2·pad_next)·cout` (fc2: `4·cout + 1`) theo địa chỉ RTL. Mạng ECG cần tối đa 3 008 / 4 096 B. Thêm cờ `--ifmap-depth`, nhãn trượt `ifmap`, dòng dashboard "IFMAP bank peak" `[D]`.
 *   **Lưu lượng SRAM** tính theo từng nhóm ô: đọc `K·(ru + cu) + 4·cu`, ghi `n_out` (trừ ô GAP) + đệm + đóng gói GAP / INT32 / argmax. Khớp từng byte với bộ đếm trong mô phỏng RTL; nhãn đổi `[A]` → `[V]`.
 
@@ -143,7 +171,7 @@ Công cụ mới cần thư viện in bảng thì thêm vào lệnh g++:
 *   [x] Hiệu chuẩn `CostTable` (LE, bộ nhân 9-bit, công suất) từ Quartus 3×3, 6×8, 7×7 (2026-12-12).
 *   [x] Hiệu chuẩn số M9K theo bảng RAM của Quartus (2026-12-12).
 *   [x] Lưu lượng SRAM khớp mô phỏng RTL (2026-12-12).
-*   [ ] Công suất có toggle từ mô phỏng (VCD/SAF); đối chiếu M9K ở 6×8 khi build lại.
+*   [~] Công suất có toggle từ mô phỏng (VCD): đã có ở 3×3, 6×8, 7×7; chờ 6×5. Đối chiếu M9K ở 6×8: xong, khớp 62.
 *   [ ] Gom `HW_DEFAULT` (`run_timing.cpp`) và `hw_base` (`main_eval.cpp`) vào `hw_presets.h`.
 *   [ ] `layer_cycles`: kiểm `n_shapes > 0` trước khi đọc `shapes[0]`.
 *   [x] Sửa chú thích đầu `ppa_types.h` ("sai số < 5–10 %" đã lỗi thời) và phần đầu `scripts/run_perf.sh` (cách dùng, file build).
@@ -245,4 +273,5 @@ Kết quả đạt **PASS 100% bit-exact**:
 ### [Next] Việc tiếp theo
 *   [ ] **Nhánh 2 (Tầng 1):** Viết Analytical Profiler trong C/C++ đọc `MODEL_LAYERS[]` và `HwParams` để tính MACs, Tiling, Cycles ước lượng, Peak/Effective GOPs, PE Utilization (%) và kiểm tra fit SRAM.
 *   [ ] **Nhánh 2 (Tầng 2):** Dựng mô hình SystemC/TLM và hiệu chuẩn Area/Power bằng số liệu Synthesis thực tế của phần cứng CNN1D.
-*   [ ] **Mở rộng bài toán:** Thêm hàm Frontend cho **PPG** trong `gen_c_model.py` và kiểm chứng bit-exact trên `c_ref/`.
+*   [x] **Mở rộng bài toán:** `gen_c_model.py --model ppg`, `c_ref` khớp từng bit 384 cửa sổ PPG (2026-12-13).
+*   [x] **Dilation (2026-12-13):** thêm trường `dilation` vào `LayerConfig` (ngay sau `kw`), `c_ref` khớp từng bit `ppg_v1` (dilation 1-2-4-8). `model/perf` chưa tính phần đệm rộng hơn của layer có dilation.

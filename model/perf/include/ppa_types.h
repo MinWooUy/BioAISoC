@@ -4,9 +4,12 @@
 	- LayerMetrics, TotalPPA: kết quả của eval_layer / eval_model (estimator.h).
 	- Độ đúng thời gian (PROFILE_RTL_V1): conv0..conv3, fc1, fc2 lệch 0 chu kỳ so với RTL
 	  ở mọi mảng đã đo; tổng 6 layer khớp board ở 3x3, 6x8, 7x7.
-	- LE / bộ nhân 9-bit / công suất: hệ số CostTable fit từ báo cáo Quartus 18.1 (3 bản build
-	  3x3, 6x8, 7x7 trên 10M50DAF484C7G). Công suất là ước lượng vectorless (độ tin cậy Low).
-	- Số M9K: tính theo cấu trúc bộ nhớ RTL, khớp bảng RAM của Quartus (7x7: 63, 3x3: 50 + 1).
+	- LE / bộ nhân 9-bit / công suất: hệ số CostTable fit từ báo cáo Quartus 18.1 (4 bản build
+	  3x3, 6x5, 6x8, 7x7 trên 10M50DAF484C7G) của RTL đã sửa partial_sum_manager và scan_endpoint_mux.
+	  Công suất là ước lượng vectorless (độ tin cậy Low).
+	- Số M9K: tính theo cấu trúc bộ nhớ RTL, khớp bảng RAM của Quartus ở 3x3: 50, 6x5: 58, 6x8: 62, 7x7: 63.
+	- AsicCost: hệ số sky130 [Y] (Yosys + thư viện sky130, sau tổng hợp, chưa layout).
+	- Ô chưa có số đo mang giá trị NOT_MEASURED; khi in hiện "chua do".
 	- Lưu lượng SRAM (sram_rd_bytes / sram_wr_bytes): khớp từng byte với bộ đếm rd_en / wr_en
 	  trong mô phỏng RTL (conv0..conv3, fc1, fc2).
 	- Chi tiết: docs/model/perf_model.md.
@@ -19,23 +22,30 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <math.h>
 
 #include "timing_model.h"
+
+// Đánh dấu hệ số chưa đo. Dùng NAN để mọi phép tính có ô này cũng ra "chưa đo", không thể ra một số sai.
+// Lưu ý: so sánh với NAN luôn sai, nên phải hỏi has_value() trước khi xếp hạng hoặc kiểm ràng buộc.
+#define NOT_MEASURED NAN
+static inline bool has_value(double v){
+	return !isnan(v);
+}
 
 // Hệ số hiệu chuẩn (thời gian: RTL sim; diện tích / công suất: Quartus Fitter / Power Analyzer)
 typedef struct{
 	TimingProfile timing;
 
-	// Diện tích FPGA (MAX 10 tính theo logic element, LE)
+	// Diện tích FPGA (MAX 10 tính theo logic element, LE). Hai hệ số LE fit theo số PE
 	double base_ctrl_lut;     // LE cố định: UART, controller, FC/post-process
 	double lut_per_pe;        // LE tăng thêm cho mỗi PE (PE + logic tăng theo kích thước mảng)
 	double base_dsp;          // bộ nhân 9-bit cố định, nằm ngoài mảng PE
 	double dsp_per_pe;        // bộ nhân 9-bit cho mỗi PE (0: bộ nhân PE viết bằng logic)
 	// Số block BRAM (M9K) = 2 bank ifmap + 2 bank weight + bias + RAM nhỏ cố định
-	//                      + (R + C) FIFO feeder + thanh ghi trễ skew của lane ifmap
+	//                      + (R + C) FIFO feeder + mạch trễ của feeder (skew_blocks, analytical_model.cpp)
 	double bram_block_kbit;   // dung lượng dùng được của 1 block ở độ rộng 8 bit (M9K: 1024 x 8 = 8 kbit)
-	double bram_misc_blocks;  // RAM nhỏ cố định ngoài các bank (preshift, shift_mem)
-	double bram_skew_per_row; // block cho trễ skew mỗi lane ifmap từ hàng thứ 3 (Quartus altshift_taps)
+	double bram_misc_blocks;  // RAM nhỏ cố định ngoài các bank (preshift_mem, bản sao shift_mem cho FC)
 
 	// Công suất: P = p_static + p_io + (p_dyn_base + p_dyn_per_pe * PEs) * f / f_ref
 	// Năng lượng mỗi lần suy luận: E = P * latency
@@ -44,7 +54,36 @@ typedef struct{
 	double p_dyn_base_mw;     // công suất động phần cố định, tại f_ref (mW)
 	double p_dyn_per_pe_mw;   // công suất động thêm cho mỗi PE, tại f_ref (mW)
 	double f_ref_hz;          // tần số khi lấy các hệ số công suất động
+
+	// Chưa tham gia công thức, chỉ để in trạng thái
+	double p_host_if_mw;      // phần của p_dyn_base_mw thuộc UART + bộ lệnh, đo khi ngõ vào rảnh
+	double p_board_scale;     // công suất đo trên board / công suất Quartus (USB power meter) [M]
 } CostTable;
+
+// Hệ số ASIC sky130 [Y]. Chu kỳ vẫn lấy từ TimingProfile vì không phụ thuộc công nghệ.
+//   A = a0 + a1*R*C + a2*(R + C) + N_macro*A_macro
+//   E = N_mac*e_mac + N_rd*e_rd + N_wr*e_wr + N_idle*e_idle + N_ck*e_ck + P_leak*t
+typedef struct{
+	// SRAM macro CF_SRAM_1024x32 (1 cổng, 32 bit, ghi riêng từng byte), .lib corner tt 25C 1.8V
+	uint32_t macro_bytes;     // dung lượng 1 macro
+	uint32_t macro_lanes;     // số lane FIFO feeder dùng chung 1 macro (mỗi lane 1 byte của từ 32 bit)
+	double macro_area_um2;
+	double macro_fmax_mhz;    // trần tần số do macro (min_period trong .lib)
+	double e_rd_pj;           // một lần đọc (cả hai cạnh xung nhịp)
+	double e_wr_pj;           // một lần ghi
+	double e_idle_pj;         // một chu kỳ macro không đọc không ghi (EN = 0)
+	double macro_leak_nw;
+
+	// Phần logic
+	double a0_um2;            // điều khiển, không đổi theo mảng
+	double a1_um2;            // mỗi PE
+	double a2_um2;            // mỗi lane feeder (R + C)
+	double e_mac_pj;          // một phép nhân cộng
+	double e_ff_pin_pj;       // chân CLK của một flip-flop mỗi chu kỳ; chỉ là cận dưới của e_ck_pj
+	double e_ck_pj;           // đầy đủ mỗi flip-flop mỗi chu kỳ: chân CLK + bên trong + cây xung nhịp
+	double logic_leak_nw;     // rò của phần logic
+	double fmax_mhz;          // tần số tối đa của phần logic
+} AsicCost;
 
 // Kết quả đánh giá 1 layer
 typedef struct{
@@ -92,5 +131,30 @@ typedef struct{
 	double energy_uj;	// Năng lượng / 1 inference (uJ)
 	double avg_power_mw; // Công suất trung bình (mW)
 } TotalPPA;
+
+// Kết quả ASIC của toàn mạng (eval_asic). Năng lượng tính cho 1 lần suy luận, đơn vị uJ.
+typedef struct{
+	uint32_t n_macro;
+	uint64_t sram_rd;     // số lần đọc ifmap, weight, bias
+	uint64_t sram_wr;     // số lần ghi ifmap
+	uint64_t fifo_rd;     // số lần đọc macro FIFO feeder
+	uint64_t fifo_wr;     // số lần ghi macro FIFO feeder
+
+	double area_macro_mm2;
+	double area_logic_mm2;
+	double area_mm2;
+
+	double e_sram_uj;     // đọc + ghi ifmap, weight, bias
+	double e_fifo_uj;     // đọc + ghi FIFO feeder
+	double e_idle_uj;     // macro chờ
+	double e_sram_leak_uj;
+	double e_ff_pin_uj;   // chân CLK của flip-flop
+	double e_mac_uj;
+	double e_ck_uj;       // toàn bộ phần xung nhịp của logic (đã gồm e_ff_pin_uj)
+	double e_logic_leak_uj;
+	double e_known_uj;    // tổng các ô đã có số: cận dưới, KHÔNG phải năng lượng của chip
+	double energy_uj;
+	double avg_power_mw;
+} AsicPPA;
 
 #endif
