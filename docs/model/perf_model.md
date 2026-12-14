@@ -1,354 +1,402 @@
-# Mô hình Hiệu năng & DSE (`model/perf/` + `model/test/`)
+# Mô hình hiệu năng và chọn cấu hình
 
-Tài liệu này mô tả cách `BioAISoC` ước lượng số ô (tiling), số chu kỳ theo pha khớp RTL (8 pha cho conv, thêm pha `xs` cho FC), cũng như cách quét PPA / DSE cho các kích thước mảng PE khác nhau.
+`model/perf/` tính số chu kỳ, bộ nhớ, tài nguyên, công suất của một mạng trên mảng PE cỡ R×C, rồi quét các cỡ mảng để chọn cấu hình.
+Số chu kỳ khớp RTL; tài nguyên và công suất là ước lượng từ báo cáo tổng hợp. Mỗi số có nhãn nguồn:
 
----
+| Nhãn | Nghĩa |
+|---|---|
+| `[V]` | Khớp mô phỏng RTL hoặc board |
+| `[D]` | Suy ra từ `[V]` hoặc từ cấu trúc RTL |
+| `[Q]` | Fit từ báo cáo Quartus |
+| `[Y]` | Yosys + sky130, sau tổng hợp, chưa layout |
+| `[S]` | Thông số chọn trước |
+| `[M]` | Chờ đo trên board |
+| `chua do` | Chưa có số. Mọi kết quả phụ thuộc ô này cũng in `chua do` |
 
-## 1. Kiến trúc đường ống đánh giá
+Mô hình giữ hệ số của ba phiên bản RTL, chọn bằng `--rtl`. Bảng dưới là `v0` và `v1`:
 
-Toàn bộ nhánh hiệu năng đi qua 4 tầng liên tiếp, tách bạch rõ **hình học chia ô**, **mô hình chu kỳ RTL**, **ước lượng PPA** và **công cụ CLI**:
-
-![Hình 1. Luồng dữ liệu của mô hình hiệu năng](figures/perf_flow.png)
-
-*Hình 1. Luồng dữ liệu: `LayerConfig`, `HwParams`, `CostTable` → `eval_layer` (lặp cho từng layer) → `eval_model` → `main_eval` / `run_timing`. Khối tô xanh là lõi mô hình thời gian.*
-
-> Số liệu trong các hình lấy từ `bash scripts/run_timing.sh --array 7x7 --detail` (`PROFILE_RTL_V1`); khi model hoặc profile thay đổi cần cập nhật lại hình.
-
----
-
-## 2. Bộ chia ô (`tile_planner`)
-
-Nguồn: [`model/perf/include/tile_planner.h`](../../model/perf/include/tile_planner.h), [`model/perf/src/tile_planner.cpp`](../../model/perf/src/tile_planner.cpp).
-
-`plan_layer(const LayerConfig* l, const HwParams* hw)` chia một layer thành các ô khớp đúng cách điều khiển của RTL (`conv1d_layer_top`, `conv1d_layer_controller`, `fmap_writer`):
-
-### 2.1. Quy tắc số hàng mỗi ô (`row_per_tile`)
-
-- Nếu `pool == 1`: cần ghép cặp hàng chẵn cho MaxPool stride 2:
-  $$\text{rpt} = \begin{cases} R \mathbin{\&} \sim 1 & \text{nếu } R \ge 2 \\ 1 & \text{nếu } R < 2 \end{cases}$$
-- Nếu `pool == 0`: $\text{rpt} = R$ (với $R = \text{pe\_rows}$, $C = \text{pe\_cols}$).
-
-### 2.2. Phân loại ô (`TileKind`) & số output ghi ra mỗi ô (`n_out`)
-
-Thứ tự ưu tiên phân loại trong `kind_of(l)`:
-
-| Thứ tự | Điều kiện | `TileKind` | `n_out` (số phần tử ghi SRAM mỗi ô) |
-|---:|---|---|---|
-| 1 | `flags & F_OUT_INT32` | `TK_FC_INT32` | `0` (xuất qua đường logits int32) |
-| 2 | `flags & F_ROW_COMBINE` | `TK_FC_COMBINE` | `cu` (gộp 3 hàng thành 1 hàng output) |
-| 3 | `gap != 0` | `TK_CONV_GAP` | `ru * cu` |
-| 4 | `pool != 0` | `TK_CONV_POOL` | `(ru >> 1) * cu` |
-| 5 | Mặc định | `TK_CONV` | `ru * cu` |
-
-### 2.3. Gom tối đa 4 nhóm hình dạng ô (`TileShape`)
-
-Đặt $fr = \lfloor \text{out\_len} / \text{rpt} \rfloor$, $lr = \text{out\_len} \bmod \text{rpt}$, $fc = \lfloor \text{cout} / C \rfloor$, $lc = \text{cout} \bmod C$. Thay vì mô phỏng từng ô lẻ, `plan_layer` gom thành tối đa 4 nhóm `TileShape` (bỏ qua nhóm có `count == 0`):
-
-| Nhóm ô | Kích thước `(ru, cu)` | Số lượng `count` |
+| | `v1` | `v0` |
 |---|---|---|
-| Ô đầy (Full) | `(rpt, C)` | `fr * fc` |
-| Ô thiếu cột (Partial-col) | `(rpt, lc)` | `lc ? fr : 0` |
-| Ô thiếu hàng (Partial-row) | `(lr, C)` | `lr ? fc : 0` |
-| Ô góc (Corner) | `(lr, lc)` | `(lr && lc) ? 1 : 0` |
+| Đọc SRAM | 4, 8 hoặc 16 byte mỗi chu kỳ, theo cạnh lớn của mảng (≤ 4, ≤ 8, > 8) | 1 byte mỗi chu kỳ |
+| Các ô conv | Chạy gối nhau: nạp ô sau trong khi tính ô trước | Xong một ô mới tới ô kế |
+| Dilation | Có | Không |
+| Đã kiểm | Mô phỏng RTL, build Quartus; **chưa chạy trên board** | Mô phỏng, Quartus, board |
 
-Ví dụ `conv3` trên mảng `7×7` có đủ 4 nhóm: `fr = 6, lr = 3, fc = 9, lc = 1` → 54 ô `7×7` + 6 ô `7×1` + 9 ô `3×7` + 1 ô `3×1` = 70 ô (khớp `run_timing --detail`).
+**`v2` (mặc định, đang có trong `rtl/`)** giống `v1`, chỉ khác cách cất dữ liệu trong SRAM:
 
-![Hình 2. Chia ô conv3 trên mảng 7×7](figures/perf_tiling.png)
+- `v1` chia mỗi bank thành `B` mảnh rộng 1 byte, mỗi mảnh một địa chỉ, nên đọc được `B` byte từ vị trí bất kỳ.
+- `v2` gói 4 byte vào một từ 32 bit và đọc theo hàng `B` byte thẳng hàng. Trên sky130, một macro cho đủ 4 byte thay vì 1.
+- Đổi lại, cửa sổ bắt đầu giữa hàng phải đọc thêm một hàng. Số kênh vào chia hết cho `B` thì không mất gì.
+- Đã kiểm bằng mô phỏng RTL; **chưa chạy trên board**.
 
-*Hình 2. Chia ô `conv3` (45 vị trí × 64 kênh) trên mảng `7×7`; số trong ô là thứ tự duyệt (hàng ngoài, cột trong).*
+## 1. Luồng tính
 
----
+![Luồng dữ liệu của mô hình hiệu năng](figures/perf_flow.png)
 
-## 3. Mô hình thời gian theo pha (`timing_model`)
+`run_timing` (so với số đo) và `run_perf` (chọn cấu hình) cùng gọi `eval_layer`, nên luôn ra cùng số chu kỳ.
 
-Nguồn: [`model/perf/include/timing_model.h`](../../model/perf/include/timing_model.h), [`model/perf/src/timing_model.cpp`](../../model/perf/src/timing_model.cpp).
+## 2. Chia lớp thành ô (`tile_planner`)
 
-### 3.1. Công thức pha cho mỗi ô (`tile_phase`)
+Mỗi ô tính tối đa R vị trí thời gian × C kênh ra. Duyệt hàng ngoài, cột trong, giống RTL.
 
-Với một nhóm ô có kích thước `(ru, cu, k, n_out)`, số hàng mảng PE là `R`, và cấu hình `TimingProfile p`. Ô conv có 8 pha (`xs = 0`); ô FC dùng cùng các pha đó và thêm pha `xs`:
+- Lớp có pool dùng số hàng chẵn lớn nhất (`R & ~1`) để ghép cặp; lớp khác dùng đủ R hàng.
+- Các ô gom thành tối đa 4 nhóm: đầy, thiếu cột, thiếu hàng, góc. Ví dụ `conv3` của ECG ở 7×7: 54 ô 7×7, 6 ô 7×1, 9 ô 3×7, 1 ô 3×1.
 
-| Pha | Công thức chu kỳ | Ý nghĩa trên RTL |
+| Loại lớp | Số byte ghi ra mỗi ô (`n_out`), với ô `ru × cu` |
+|---|---|
+| Conv, conv + GAP | `ru * cu` |
+| Conv + pool | `(ru / 2) * cu` |
+| FC1 (`row_combine`) | `cu` |
+| FC2 (`out_int32`) | 0, ghi trong pha `xs` |
+
+![Chia ô conv3 trên mảng 7×7](figures/perf_tiling.png)
+
+## 3. Số chu kỳ (`timing_model`)
+
+Hằng số nằm trong `PROFILE_RTL_V2`, `PROFILE_RTL_V1` và `PROFILE_RTL_V0`, đổi được bằng `--set`.
+
+### 3.1. Một ô chạy riêng
+
+Số chu kỳ là tổng các pha. Cách này dùng cho mọi ô của v0, và cho các ô FC của v1, v2.
+
+| Pha | Chu kỳ | Việc của RTL |
 |---|---|---|
-| `load` | $\lceil k / \text{load\_bpc} \rceil \cdot \max(ru, cu) + \text{load\_lat}$ | Nạp IFMap & Weight từ SRAM vào feeder FIFO |
-| `launch` | `p->launch` | Trạng thái `S_CORE_START` khởi phát mảng PE |
-| `preload` | `cu + p->preload_c` | Nạp trước trọng số/bias vào cột PE |
-| `compute` | `k + ru + cu + p->compute_c` | Dòng dữ liệu chạy qua mảng systolic `ru × cu` |
-| `drain` | `cu + p->drain_c` | Xả kết quả tích lũy ra khỏi mảng |
-| `post` | `R + p->post_c` | Hậu xử lý (requant, ReLU, pool/GAP) |
-| `xs` | `p->xs_per_col * cu + p->xs_c` (chỉ FC; conv = 0) | FSM post-PE `xs` của `conv1d_layer_top`: fc1 gộp hàng (`XS_RD → XS_C1 → XS_C2 → XS_COMB`), fc2 xuất int32 (`XS_I32`), 4 chu kỳ mỗi cột |
-| `write` | `n_out + p->write_c`; `0` với `TK_FC_INT32` | Ghi FMap đầu ra về SRAM (fc2 tự ghi trong pha `xs`, không qua writer) |
-| `handshake` | `p->handshake` | Commit ô hiện tại và phát lệnh cho ô kế tiếp |
+| `load` | `max(ru * n_if, cu * n_w) + 6` | Nạp ifmap và trọng số vào FIFO |
+| `launch` | `1` | Khởi động mảng PE |
+| `preload` | `cu + 5` | Nạp bias |
+| `compute` | `K + ru + cu + 3` | Nhân cộng |
+| `drain` | `cu + 1` | Xả kết quả |
+| `post` | `R + 1` | Làm tròn, ReLU |
+| `xs` (chỉ FC) | `4 * cu + 1` | Ghép hàng (FC1), xuất INT32 (FC2) |
+| `write` | `n_out + 1` | Ghi SRAM |
+| `handshake` | `2` | Chuyển sang ô kế |
 
-*(Lưu ý: $\lceil k / \text{load\_bpc} \rceil$ được cài đặt bằng chia nguyên `(k + load_bpc - 1) / load_bpc`.)*
+`n_if`, `n_w` là số lần đọc để nạp một hàng và một cột PE, với `B` byte mỗi lần: `n_w = ⌈K / B⌉`, `n_if = ⌈K / B⌉`.
+Lớp có dilation đọc riêng từng hàng kernel: `n_if = kw * ⌈cin / B⌉`.
 
-![Hình 3. Tám pha của một ô conv0 6×7 trên mảng 7×7](figures/perf_tile_phases.png)
+Trên v2, số lần đọc tùy vị trí của ô, vì phải tính cả phần lệch hàng. Một đoạn dài `L` byte bắt đầu ở địa chỉ `a` cần `⌊(a + L - 1) / B⌋ - ⌊a / B⌋ + 1` lần đọc; `load` lấy tổng của mọi đoạn trong ô.
 
-*Hình 3. Tám pha của ô đầu tiên `conv0` (`6×7`, `K = 7`, `n_out = 21`) trên mảng `7×7`: tổng 131 chu kỳ, khớp `tb_tile_timing`. Pha `load` chiếm 55/131 chu kỳ.*
+### 3.2. Các ô conv chạy gối nhau (v1, v2)
 
-### 3.2. Tổng chu kỳ mỗi ô & Tổng chu kỳ mỗi layer (`layer_cycles`)
+Ô sau vào mảng PE khi cả ba việc dưới đây đều xong. Khoảng cách giữa hai ô liên tiếp là giá trị lớn nhất:
 
-- **Mọi loại ô (Conv / Pool / GAP / FC)** dùng chung một công thức; với conv thì `xs = 0`:
-  - Chế độ tuần tự (`overlap == false`, RTL hiện tại):
-    $$\text{total} = \text{load} + \text{launch} + \text{preload} + \text{compute} + \text{drain} + \text{post} + \text{xs} + \text{write} + \text{handshake}$$
-  - Chế độ nạp chồng tính (`overlap == true`, giả định cải tiến; chưa đối chiếu RTL):
-    $$\text{total} = \max(\text{load}, \text{compute}) + \text{launch} + \text{preload} + \text{drain} + \text{post} + \text{xs} + \text{write} + \text{handshake}$$
-- **Tổng chu kỳ toàn layer:**
-  $$\text{cycles}_{\text{layer}} = \sum_{j=0}^{n_{\text{shapes}}-1} \text{total}_j \cdot \text{count}_j + \begin{cases} 2 \cdot \text{pad\_next} \cdot \text{cout} + \text{layer\_close} & \text{nếu là Conv / Pool / GAP} \\ \text{fc\_close} + [\text{F\_GAP\_IN}] \cdot \text{gpack\_rows} \cdot \text{k\_len} & \text{nếu là FC} \end{cases}$$
-  - Với FC, `gpack_rows · k_len` là trạng thái `L_GPACK` (gói 3 hàng `GAP_lo`, `GAP_hi`, `RR` × `k_len`; fc1 của ECG: 3 × 68 = 204 chu kỳ). `fc_close` là phần điều khiển đầu và cuối layer nằm ngoài các ô (đo được 6 chu kỳ ở cả fc1 và fc2, ở mọi kích thước mảng), đã trừ bước "phát ô kế" mà ô cuối không dùng.
-  - Ví dụ fc1 trên mảng `4×4`: 8 ô `3×4`, mỗi ô `278 + 1 + 9 + 78 + 5 + 5 + 17 + 5 + 2 = 400` chu kỳ; layer = `8·400 + 6 + 3·68 = 3,410`, khớp `tb_fc_layers`.
+| Ràng buộc | Chu kỳ tính từ lúc ô trước vào mảng |
+|---|---|
+| Nạp xong dữ liệu của ô sau | `load` |
+| Feeder phát xong ô trước | `K + 1` |
+| Xả, hậu xử lý, ghi của ô trước kịp xong | `max(R + 2C, R + C + 4, R_ghi * C + 4) + (số hàng, số cột mà ô sau thiếu so với ô trước)` |
 
-### 3.3. Bộ hệ số mặc định `PROFILE_RTL_V1`
+- `R_ghi` là `R / 2` nếu lớp có pool, ngược lại là `R`.
+- Ô conv không có `launch`, `preload`, `handshake`: bias được cộng lúc xả.
+- Chu kỳ của lớp tính đến khi ô cuối ghi xong. Khối ghi phục vụ từng ô một, theo đúng thứ tự phát.
 
-| Khóa (`--set`) | Giá trị `PROFILE_RTL_V1` | Mô tả |
-|---|---:|---|
-| `load_lat` | `6` | Độ trễ đường nạp loader + FIFO |
-| `load_bpc` | `1` | Số byte loader đọc mỗi chu kỳ (`1` = SRAM 8-bit hiện tại; `4` = giả định SRAM 32-bit) |
-| `launch` | `1` | Số chu kỳ `S_CORE_START` |
-| `preload_c` | `5` | Hằng số cộng thêm của pha `preload` |
-| `compute_c` | `3` | Hằng số cộng thêm của pha `compute` |
-| `drain_c` | `1` | Hằng số cộng thêm của pha `drain` |
-| `post_c` | `1` | Hằng số cộng thêm của pha `post` |
-| `write_c` | `1` | Hằng số cộng thêm của pha `write` |
-| `handshake` | `2` | Chu kỳ commit + phát ô kế |
-| `layer_close` | `5` | Chu kỳ đóng layer Conv |
-| `xs_per_col` | `4` | Số chu kỳ FSM `xs` cho mỗi cột (FC) |
-| `xs_c` | `1` | Hằng số cộng thêm của pha `xs` (FC) |
-| `fc_close` | `6` | Chu kỳ ngoài các ô của layer FC |
-| `gpack_rows` | `3` | Số hàng gói ở `L_GPACK` (layer FC có `F_GAP_IN`) |
-| `overlap` | `0` (`false`) | `0`: nạp xong mới tính; `1`: nạp chồng tính |
+Khi `K` đủ lớn thì `K + 1` quyết định, mảng PE gần như luôn bận. `run_perf` in `Load share` là phần thời gian mảng PE đứng chờ dữ liệu.
 
----
+### 3.3. Cộng thêm cho cả lớp
 
-## 4. Kết quả kiểm chứng so với RTL & FPGA Board
+- Conv: `2 * pad_next * cout`, cộng `7` (v1, v2) hoặc `5` (v0).
+- FC: `5`; cộng `3 * K + 1` khi đọc GAP (FC1 của ECG: 205); cộng `1` khi có argmax.
 
-Toàn bộ số liệu tham chiếu dưới đây là số đo đã xác thực trên RTL `main @ 7457648` (lưu trực tiếp trong `REFS[]` của `model/test/run_timing.cpp` và `model/README.md`). Hai mảng `4×4` và `8×4` là **tập hold-out** cho conv (không dùng để fit hệ số conv). Hệ số FC (`xs_*`, `fc_close`, `gpack_rows`) được rút từ `tb_fc_layers` ở cả 4 mảng `3×3`, `4×4`, `7×7`, `8×4`; với FC, phép kiểm độc lập là tổng board ở `6×8` (mục 4.2).
+Ví dụ trên **v0**: ô đầu của `conv0` ở 7×7 mất 131 chu kỳ, riêng nạp dữ liệu 55:
 
-### 4.1. Layer `conv0..conv3` (so từng layer với RTL / Board)
+![Tám pha của một ô conv0](figures/perf_tile_phases.png)
 
-| Mảng PE | Nguồn đối chiếu | `conv0` | `conv1` | `conv2` | `conv3` | Sai số |
-|---|---|---:|---:|---:|---:|---:|
-| `7×7` | `[Đo]` Board + `tb_tile_timing` | 21,429 | 104,379 | 124,603 | 113,321 | **0 chu kỳ** |
-| `4×4` *(hold-out)* | `[RTL]` `tb_tile_timing` | 29,949 | 161,349 | 194,341 | 194,837 | **0 chu kỳ** |
-| `8×4` *(hold-out)* | `[RTL]` `tb_tile_timing` | 22,929 | 141,669 | 171,877 | 164,117 | **0 chu kỳ** |
 
-### 4.2. Tổng 6 layer ECG (so với FPGA Board `[Đo]`)
+## 4. Kiểm chứng số chu kỳ
 
-| Mảng PE | Model (chu kỳ) | Board `[Đo]` (chu kỳ) | Sai lệch |
-|---|---:|---:|---:|
-| `7×7` | 367,091 | 367,091 | **0.000 %** |
-| `6×8` | 347,003 | 347,003 | **0.000 %** |
-| `3×3` | 1,097,565 | 1,097,565 | **0.000 %** |
+Mọi số dưới đây là **số đo**; mô hình lệch **0 chu kỳ** ở tất cả.
 
-*Trước khi tách pha FC (hằng `fc_oh = 55`), ba sai lệch này là −0.082 %, −0.093 %, −0.005 %.*
+### 4.1. RTL v1, mô phỏng `tb_model_layers`
 
-### 4.3. Layer `fc1`, `fc2` (so với `tb_fc_layers`)
+| Mạng | Mảng | conv0 | conv1 | conv2 | conv3 | fc1 | fc2 | Tổng | So với v0 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ECG | 3×3 | 13 052 | 80 343 | 96 256 | 63 863 | 2 072 | 178 | 255 764 | nhanh 4.3 lần |
+| ECG | 4×4 | 5 148 | 31 141 | 37 791 | 38 238 | 1 778 | 123 | 114 219 | 5.1 |
+| ECG | 6×5 | 4 895 | 17 174 | 19 165 | 20 263 | 1 449 | 109 | 63 055 | 7.1 |
+| ECG | 6×8 | 3 482 | 10 529 | 12 529 | 12 926 | 1 146 | 109 | 40 721 | 8.5 |
+| ECG | 7×7 | 4 897 | 12 335 | 14 798 | 13 711 | 1 249 | 110 | 47 100 | 7.8 |
+| ECG | 8×8 | 3 366 | 8 113 | 10 063 | 9 778 | 1 154 | 111 | 32 585 | |
+| PPG v0 | 6×5 | 5 275 | 12 694 | 17 966 | 11 460 | 1 449 | 75 | 48 919 | 7.2 |
+| PPG v0 | 6×8 | 3 415 | 7 821 | 11 267 | 7 397 | 1 146 | 75 | 31 121 | |
+| PPG v0 | 7×7 | 4 338 | 9 147 | 12 686 | 7 411 | 1 249 | 76 | 34 907 | |
+| PPG v1 | 3×3 | 22 447 | 57 625 | 83 352 | 35 225 | 2 072 | 76 | 200 797 | |
+| PPG v1 | 4×4 | 8 897 | 22 645 | 32 837 | 19 389 | 1 778 | 77 | 85 623 | |
+| PPG v1 | 6×5 | 5 339 | 13 078 | 18 638 | 11 460 | 1 449 | 75 | 50 039 | |
+| PPG v1 | 6×8 | 3 479 | 8 205 | 11 939 | 7 397 | 1 146 | 75 | 32 241 | |
+| PPG v1 | 7×7 | 4 402 | 9 531 | 13 358 | 7 411 | 1 249 | 76 | 36 027 | |
+| PPG v1 | 8×8 | 2 665 | 6 173 | 8 973 | 5 053 | 1 154 | 77 | 24 095 | |
 
-| Mảng PE | `fc1` `[RTL]` | `fc2` `[RTL]` | Model theo pha | Model cũ (`fc_oh = 55`): `fc1` / `fc2` |
-|---|---:|---:|---:|---:|
-| `7×7` | 3,137 (board khớp) | 222 (board khớp) | **0 chu kỳ** | −9.53 % / −0.90 % |
-| `3×3` | 3,755 | 274 | **0 chu kỳ** | −2.48 % / +12.41 % |
-| `4×4` | 3,410 | 219 | **0 chu kỳ** | −5.69 % / +0.46 % |
-| `8×4` | 3,442 | 223 | **0 chu kỳ** | −6.57 % / −1.35 % |
+- PPG v1 có dilation 1, 2, 4, 8. PPG v0 cũng lệch 0 ở 3×3, 4×4 và 8×8.
+- Ngoài bảng trên còn 481 lớp conv tạo ngẫu nhiên (số hàng, số kênh, K, dilation, pool, GAP, hàng đệm bất kỳ) trên 9 cỡ mảng từ 3×3 tới 10×12: lệch 0 ở mọi lớp.
+- Hằng số `7` của conv lấy từ mô phỏng 6×5; các mảng khác và các lớp ngẫu nhiên là phép kiểm độc lập.
+- Số chu kỳ trên board của v1 chưa có.
 
-Model cũ lệch vì: không có `L_GPACK` (204 chu kỳ ở fc1), không có `R` (pha `post`), coi `xs`/`write` là hằng trong khi chúng tăng theo `cu`, và cộng `fc_oh` cho cả ô `1×1` của fc2 ở `3×3`.
+**RTL v2**, cùng cách đo. Chỉ `conv0` của ECG (K = 7, không chia hết cho `B`) khác v1:
 
-### 4.4. Quy trình kiểm chứng & cập nhật khi RTL thay đổi
+| Mạng | | 3×3 | 4×4 | 6×5 | 6×8 | 7×7 | 8×8 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ECG | conv0 | 14 492 | 5 868 | 4 899 | 3 488 | 4 903 | 3 372 |
+| ECG | Tổng | 257 204 | 114 939 | 63 059 | 40 727 | 47 106 | 32 591 |
+| ECG | Chậm hơn v1 | 0.56 % | 0.63 % | 0.01 % | 0.01 % | 0.01 % | 0.02 % |
+| PPG v1 | Tổng | 200 797 | 85 623 | 50 039 | 32 241 | 36 027 | 24 095 |
 
-![Hình 4. Quy trình kiểm chứng và cập nhật mô hình khi RTL thay đổi](figures/perf_validation.png)
+PPG v1 bằng hệt v1 ở mọi lớp. Thêm 2 000 lớp conv ngẫu nhiên, hơn nửa có dilation: lệch 0 ở mọi lớp. Lớp có số kênh vào không chia hết cho `B` thì trung bình chậm hơn v1 vài phần trăm, có lớp tới 66 %.
 
-*Hình 4. RTL đổi → đo chu kỳ (`tb_tile_timing` hoặc board) → cập nhật `REFS[]` → `run_timing --detail`. Khớp thì chốt profile mới (`PROFILE_RTL_Vn`) rồi chạy DSE; lệch thì sửa `TimingProfile` (độ trễ pha) hoặc `tile_planner` (cách chia ô) và chạy lại. Mảng hold-out (`4×4`, `8×4`) không dùng để fit hệ số.*
+### 4.2. RTL v0, mạng ECG
 
----
-
-## 5. Bộ đánh giá PPA & Kiểm tra vừa phần cứng (`analytical_model`)
-
-Nguồn: [`model/perf/include/ppa_types.h`](../../model/perf/include/ppa_types.h), [`model/perf/include/estimator.h`](../../model/perf/include/estimator.h), [`model/perf/src/analytical_model.cpp`](../../model/perf/src/analytical_model.cpp).
-
-### 5.1. Điều kiện `check_layer_fit(L, hw)`
-
-Một layer bị đánh dấu `fits_hw = false` nếu vi phạm bất kỳ điều kiện nào sau đây:
-1. `pe_rows == 0 || pe_cols == 0`
-2. `L->pool && hw->pe_rows < 2` (MaxPool stride 2 cần tối thiểu 2 hàng PE)
-3. `L->cout > hw->cout_max`
-4. `L->k_len > hw->feeder_depth`
-5. `L->cout * L->k_len > hw->wgt_depth`
-6. `(L->flags & F_ROW_COMBINE) && hw->pe_rows < 3` (`fc1` gộp 3 hàng `GAP_lo`, `GAP_hi`, `RR`)
-
-### 5.2. Các chỉ số tính trong `eval_layer` & `eval_model`
-
-- **MACs:** `pos * cout * k_len` với `pos = (flags & F_ROW_COMBINE) ? 1 : out_len`.
-- **Latency (ms):** `(cycles / clk_hz) * 1e3`.
-- **Peak GOPs:** `2.0 * (pe_rows * pe_cols) * clk_hz / 1e9`.
-- **Effective GOPs:** `2.0 * total_macs / (t_sec * 1e9)`.
-- **PE Utilization (%):** `100.0 * macs / (cycles * pe_rows * pe_cols)`.
-- **Dung lượng bank IFMAP (`[D]`, theo địa chỉ trong RTL):** mỗi layer đọc tensor vào ở một bank và ghi tensor ra sang bank kia (ping-pong), nên cả hai vùng phải ≤ `ifmap_depth` byte. RTL không báo lỗi khi tràn: địa chỉ ghi bị cắt bit và ghi đè dữ liệu.
-  - vào = `(out_len + Kw − 1) · cin`, vì bộ sinh địa chỉ đọc `t·cin + k` với `k < Kw·cin`. fc1 đọc 3 hàng do `L_GPACK` ghi: cùng công thức với `out_len = 3`, `Kw = 1`.
-  - ra = `(len_post + 2·pad_next) · cout` với `len_post = out_len/2` khi pool, 1 khi row-combine (`fmap_writer` ghi `(out_pos + pad)·cout + c`, vùng đệm ở hai đầu). fc2 ghi `4·cout + 1` (INT32 + argmax). Layer GAP không ghi.
-  - `check_layer_fit` trả `false` khi tràn. `run_perf` gắn thêm nhãn trượt `ifmap` và in dòng "IFMAP overflow".
-
-| Layer | Vào (B) | Ra (B) |
-|---|---:|---:|
-| conv0 | 366 | 2 944 |
-| conv1 | 2 944 | 2 944 |
-| conv2 | 2 944 | 3 008 |
-| conv3 | 3 008 | 0 |
-| fc1 | 204 | 32 |
-| fc2 | 32 | 17 |
-
-*Bảng 4a. Vùng cần trong bank IFMAP của mạng ECG. Đỉnh 3 008 / 4 096 B (73.4 %). Vùng ra của conv0..conv2 trùng số byte ghi đo được trong mô phỏng (mục 5.4). Nguồn: `eval_layer`.*
-
-- **Lưu lượng SRAM (`[V]`, khớp mô phỏng RTL, mục 5.4):** cộng theo từng nhóm ô `(count, K, ru, cu, n_out)` của `plan_layer`:
-  - đọc = `Σ count · (K·ru + K·cu + 4·cu)`: loader ifmap đọc K byte cho mỗi hàng PE dùng, loader weight đọc K byte cho mỗi cột, bias 32 bit cho mỗi cột.
-  - ghi = `Σ count · n_out` (trừ ô GAP: GAP cộng dồn vào thanh ghi, không ghi SRAM) + `2·pad_next·cout` (conv) + đóng gói GAP của fc1 `(gpack_rows − 1)·k_len + min(k_len, gap_channels)` + `4·cout` khi `F_OUT_INT32` + 1 byte khi `F_ARGMAX`.
-  - Không tính phần host nạp trọng số / input qua UART (ngoài thời gian suy luận).
-- **Diện tích (`[Q]`, fit từ Quartus, mục 5.3):**
-  - `est_lut = base_ctrl_lut + pes * lut_per_pe` (đơn vị: logic element của MAX 10)
-  - `est_dsp = base_dsp + pes * dsp_per_pe` (đơn vị: bộ nhân 9-bit)
-  - `est_bram_blocks` (`[Q]`, số M9K) đếm theo từng bộ nhớ của RTL, mỗi bộ nhớ chiếm số block nguyên (`B` = 1024 byte, tức M9K ở độ rộng 8 bit):
-    `2·⌈ifmap_depth/B⌉ + 2·⌈wgt_depth/B⌉ + ⌈4·bias_depth/B⌉ + (R + C)·⌈feeder_depth/B⌉ + bram_misc_blocks + bram_skew_per_row·max(0, R − 2)`
-- **Công suất & năng lượng (`[Q]`, fit từ Quartus Power Analyzer, mục 5.3):**
-  - `avg_power_mw = p_static_mw + p_io_mw + (p_dyn_base_mw + pes * p_dyn_per_pe_mw) * clk_hz / f_ref_hz`
-  - `energy_uj = avg_power_mw * latency_ms` (mW × ms = µJ)
-  - Công suất không phụ thuộc số MAC hay byte SRAM: Power Analyzer ở chế độ vectorless cho một con số cố định theo mạch, không theo workload.
-
-### 5.3. Hiệu chuẩn diện tích & công suất từ Quartus
-
-Số liệu lấy từ báo cáo Quartus Prime Lite 18.1 (10M50DAF484C7G) của 3 bản build đã chạy board, lưu trong repo seminar của nhóm (`docs/quartus/3x3/`, `docs/quartus/6x8/`, `rtl/cnn1d/output_files/` cho 7×7). Công suất là kết quả Power Analyzer ở chế độ vectorless (toggle mặc định 12.5 %, Quartus tự đánh giá độ tin cậy "Low").
-
-| Mảng | PE | LE | Bộ nhân 9-bit | Fmax Slow 85°C (MHz) | Core static (mW) | I/O (mW) | Core dynamic @50 MHz (mW) | Nguồn |
+| Mảng | conv0 | conv1 | conv2 | conv3 | fc1 | fc2 | Tổng | Nguồn |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| 3×3 | 9 | 18 683 | 8 | 55.42 | 90.45 | 8.76 | 110.97 | `fit/sta.summary`, ảnh Power Analyzer 27/11 |
-| 6×8 | 48 | 43 221 | 8 | 54.83 | 91.16 | 8.76 | 260.18 | `fit/sta/pow.summary` |
-| 7×7 | 49 | 41 353 | 8 | 50.21 | 91.03 | 8.76 | 232.38 | `fit.rpt`, `sta.rpt`, `pow.rpt` đầy đủ |
+| 3×3 | | | | | 3 755 | 274 | 1 097 565 | Board (tổng), RTL (FC) |
+| 4×4 | 29 949 | 161 349 | 194 341 | 194 837 | 3 410 | 219 | 584 105 | RTL |
+| 8×4 | 22 929 | 141 669 | 171 877 | 164 117 | 3 442 | 223 | 504 257 | RTL |
+| 6×5 | 25 269 | 130 149 | 143 173 | 144 798 | 3 396 | 221 | 447 006 | RTL |
+| 6×8 | | | | | | | 347 003 | Board |
+| 7×7 | 21 429 | 104 379 | 124 603 | 113 321 | 3 137 | 222 | 367 091 | Board, RTL |
 
-*Bảng 5. Tài nguyên, fmax và công suất của 3 bản build. Nguồn: báo cáo Quartus 18.1 Lite.*
+- Hệ số conv không fit từ 4×4, 8×4, 6×5; hệ số FC không fit từ 6×5 và 6×8. Các mảng này là phép kiểm độc lập.
+- Mạng PPG cũng là phép kiểm độc lập (6×5: có và không dilation; 7×7: có dilation): mọi lớp lệch 0. Ở 6×5: `ppg_v0` 351 799 chu kỳ. `ppg_v1` đo trên bản RTL thử có dilation: 352 919.
 
-Hệ số fit bình phương tối thiểu theo số PE:
+Khi RTL đổi: đo bằng `tb_model_layers`, `tb_tile_timing` hoặc board, điền vào bảng `REFS_*` của `run_timing.cpp`, chạy `run_timing --detail` để thấy pha nào lệch, rồi thêm profile mới.
 
-| Hệ số `CostTable` | Giá trị | Cách lấy | Sai số trên 3 bản build |
-|---|---:|---|---:|
-| `base_ctrl_lut` / `lut_per_pe` | 13 347 / 596.4 LE | fit `LE = a + b·PE` | ≤ 2.9 % |
-| `base_dsp` / `dsp_per_pe` | 8 / 0 | không đổi ở cả 3 bản; bộ nhân PE (Wallace / Baugh-Wooley) làm bằng logic | 0 |
-| `p_static_mw` / `p_io_mw` | 90.9 / 8.76 mW | trung bình 3 bản | ≤ 0.5 % |
-| `p_dyn_base_mw` / `p_dyn_per_pe_mw` | 80.7 / 3.41 mW | fit `P_dyn = a + b·PE` tại 50 MHz | ≤ 6.6 % |
+![Quy trình kiểm chứng khi RTL thay đổi](figures/perf_validation.png)
 
-*Bảng 6. Hệ số diện tích và công suất trong `main_eval.cpp`. Nguồn: fit từ Bảng 5.*
+## 5. Tài nguyên, công suất, năng lượng
 
-| Mảng | LE model | LE Quartus | Sai số | Power model (mW) | Power Quartus (mW) | Sai số |
+### 5.1. Lớp có vừa phần cứng không
+
+Trượt khi vi phạm một trong các điều kiện: mảng có cạnh bằng 0; pool cần R ≥ 2; `row_combine` cần R ≥ 3; `cout ≤ cout_max`; `K ≤ feeder_depth`; `cout * K ≤ wgt_depth`; vùng vào và vùng ra đều nằm gọn trong một bank ifmap.
+
+Dilation chỉ chạy được từ v1 trở đi, và cả cửa sổ phải nằm gọn trong FIFO:
+
+- v1: `kw * ⌈cin / B⌉ ≤ feeder_depth / 4`.
+- v2: `kw * ⌈(cin + B - g) / B⌉ ≤ feeder_depth / 4`, với `g` là ước chung lớn nhất của `cin` và `B`, vì hàng kernel có thể bắt đầu giữa từ. Với `B` = 4, chỉ `cin` chia 4 dư 3 là bị chặt hơn v1 (`cin` = 3: `kw` tối đa 128 thay vì 256). Với `B` = 8, chỉ `cin` bằng 3, 5, 6, 7, 11. RTL trả mã lỗi ngay ở lệnh cấu hình, không treo.
+
+- Vùng vào: `(out_len + (Kw - 1) * dilation) * cin` byte.
+- Vùng ra: `(số vị trí sau pool + 2 * pad_next) * cout` byte; FC2 là `4 * cout`, thêm 1 khi có argmax.
+- ECG cần nhiều nhất 3 008 trong 4 096 byte. RTL không báo lỗi khi tràn mà ghi đè, nên phải kiểm ở đây.
+
+### 5.2. Công thức chung
+
+- MAC: `out_len * cout * K`, riêng FC1 tính một vị trí.
+- Hiệu suất PE: `MAC / (chu kỳ * R * C)`. GOPS tính 2 phép cho mỗi MAC.
+- Năng lượng FPGA: công suất × thời gian, không theo số MAC.
+
+### 5.3. FPGA MAX 10 `[Q]`
+
+Quartus 18.1 Lite, 10M50, ràng buộc 50 MHz. RTL v2 và v1 có 6 bản build, v0 có 4.
+
+| RTL | Mảng | LE | Flip-flop | M9K | Fmax 85 °C (MHz) | Công suất động (mW) | Theo hoạt động (mW) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **v2** | 3×3 | 19 589 | 9 818 | 50 | 54.03 | 118.50 | chưa đo |
+| **v2** | 4×3 | 21 285 | 10 406 | 52 | 54.73 | 132.73 | chưa đo |
+| **v2** | 4×4 | 23 473 | 11 207 | 52 | 54.88 | 137.55 | chưa đo |
+| **v2** | 6×5 | 33 233 | 14 990 | 77 | 54.34 | 202.02 | chưa đo |
+| **v2** | 6×8 | 42 003 | 18 606 | 84 | 51.33 | 244.87 | chưa đo |
+| **v2** | 7×7 | 42 492 | 18 679 | 85 | 52.39 | 245.10 | chưa đo |
+| v1 | 3×3 | 19 875 | 9 801 | 50 | 51.22 | 121.45 | 130.62 |
+| v1 | 4×3 | 21 431 | 10 386 | 52 | 52.80 | 129.21 | 148.04 |
+| v1 | 4×4 | 23 773 | 11 184 | 52 | 53.20 | 142.98 | 161.25 |
+| v1 | 6×5 | 33 670 | 14 943 | 77 | 53.91 | 204.63 | 217.01 |
+| v1 | 6×8 | 42 361 | 18 547 | 84 | 52.02 | 247.29 | 311.28 |
+| v1 | 7×7 | 43 000 | 18 620 | 85 | 53.85 | 251.67 | 296.76 |
+| v0 | 3×3 | 17 982 | 8 944 | 50 | 54.65 | 110.86 | 92.36 |
+| v0 | 6×5 | 28 882 | 12 565 | 58 | 54.85 | 171.54 | 125.62 |
+| v0 | 6×8 | 37 027 | 15 612 | 62 | 55.39 | 208.50 | 142.30 |
+| v0 | 7×7 | 37 407 | 15 697 | 63 | **49.80** | 213.72 | 148.14 |
+
+`B` là số byte đọc mỗi chu kỳ (v0: 1).
+
+| Đại lượng | v2 | Lệch | v1 | Lệch | v0 | Lệch |
+|---|---|---|---|---|---|---|
+| LE | `12 379 + 493.8 * PE + 744.8 * B` | ≤ 1.1 % | `12 524 + 503.4 * PE + 734.4 * B` | ≤ 1.1 % | `13 856 + 484.4 * PE` | ≤ 1.7 % |
+| Bộ nhân 9 bit | `10` | 0 | `10` | 0 | `8` | 0 |
+| Công suất động (mW) tại 50 MHz | `70.0 + 2.35 * PE + 7.65 * B` | ≤ 3.0 % | `72.7 + 2.58 * PE + 6.63 * B` | ≤ 1.8 % | `90.8 + 2.51 * PE` | ≤ 3.2 % |
+| Tĩnh + I/O (mW) | `90.8 + 8.76` | ≤ 0.4 % | như v2 | ≤ 0.4 % | như v2 | ≤ 0.4 % |
+| M9K | đếm từng bộ nhớ, dưới đây | 0 | như v2 | 0 | như v2 | 0 |
+
+**M9K** = 2 bank ifmap + 2 bank trọng số + bias + (R + C) FIFO + 2 RAM nhỏ + cổng đọc `shift_mem` + ống trễ của feeder.
+Mỗi bank chia thành `B` mảnh rộng 8 bit. v2 gói 4 byte vào một từ nhưng M9K không giảm, vì Quartus vẫn dựng mỗi byte thành một khối riêng. Mỗi FIFO của v1, v2 rộng `B` byte, sâu 256 từ, nên chiếm `⌈8B / 36⌉` block.
+Mỗi bộ nhớ chiếm số block nguyên. Hàm `skew_blocks` tính số ống trễ mà Quartus gộp vào M9K. Cổng đọc `shift_mem` tốn thêm 1 block, trừ khi số cột là lũy thừa của 2 (4×4, 6×8). Mảng chưa build có thể lệch 1 block.
+
+Lưu ý:
+
+- **7×7 của v0 trượt 50 MHz** (thiếu 0.081 ns). Cả 6 mảng của v1 và của v2 đều đạt; sát nhất là 6×8 của v2, dư 0.52 ns.
+- Mảng có cạnh trên 8 (`B` = 16) là ngoại suy: chưa có bản build nào đọc 16 byte.
+- Kiểm v2 bằng cách bỏ một bản ra rồi đoán lại: LE lệch dưới 1.8 %, riêng bỏ 6×5 thì 3.7 %; công suất động dưới 4.5 %.
+- Cùng cách kiểm đó với v1: LE lệch dưới 1.9 %, công suất động dưới 3.0 %. Riêng bỏ 6×5 thì lệch 3.8 % và 5.9 %, vì không còn điểm nào giữa 16 và 48 PE.
+- **Fmax trong bảng chỉ để ghi lại, DSE không dùng.** `run_perf` chỉ quét tần số. Mảng có chạy kịp hay không thì biết khi build; không kịp thì thêm pipeline.
+- **Công suất trong công thức giả định mọi nút đảo 12.5 %**, độ tin cậy Low. Với v1, số theo hoạt động **cao hơn** công thức: 7 % ở 3×3 và 6×5, 14 % ở 4×3, 15 % ở 4×4, 18 % ở 7×7, 25 % ở 6×8, vì PE bận 70–88 % thời gian. Với v0 thì ngược lại, số theo hoạt động chỉ bằng 67–83 % công thức, vì PE chỉ bận 9–16 %.
+- **Theo hoạt động của v1**: mô phỏng RTL mạng ECG, ghi VCD 2 000 chu kỳ của mỗi lớp conv (từ chu kỳ 1 000) và trọn fc1, rồi lấy trung bình theo số chu kỳ từng lớp (fc2 dùng số của fc1). 55 % thanh ghi có số lật từ mô phỏng, phần còn lại (UART, giải mã lệnh, nút tổ hợp) do Quartus suy ra. Một nhịp ECG tốn 1 178, 776, 596, 399, 335, 373 µJ ở 3×3, 4×3, 4×4, 6×5, 6×8, 7×7, tính cả phần tĩnh và I/O.
+- **PPG v1 ở 4×4**, đo cùng cách: công suất động 162.10 mW (ECG 161.25 mW), 448 µJ mỗi cửa sổ (ECG 595 µJ mỗi nhịp). Ở 4×4 chỉ 38 % thanh ghi có số lật từ mô phỏng.
+- Mọi bản build đều dùng để fit. Mảng trên 49 PE là ngoại suy.
+- Phần UART và giải mã lệnh chiếm khoảng 7 730 LE, không đổi theo cỡ mảng.
+
+### 5.4. Lưu lượng SRAM
+
+- Đọc: `Σ số ô * (B * (ru * n_if + cu * n_w) + 4 * cu)`. Tính cả byte thừa ở cuối cửa sổ, vì SRAM vẫn đọc đủ độ rộng. Với v0 là `K * (ru + cu) + 4 * cu`.
+- Đọc của v2: đếm số từ 4 byte có byte cần dùng, nhân 4. Từ nào trong hàng không cần thì RTL không mở.
+- Ghi: `Σ số ô * n_out` (trừ GAP), cộng hàng đệm, phần gói GAP của FC1, đầu ra INT32 và argmax.
+
+RTL v1 khớp từng byte với bộ đếm trong mô phỏng ở cả 6 lớp: ECG ở 3×3 và 6×5, `ppg_v1` ở 6×5. Ví dụ 6×5: conv1 của ECG đọc 181 440 byte.
+
+RTL v2 khớp từng lần đọc với bộ đếm trong mô phỏng, cả mạng ECG và PPG v1, ở 6 mảng. Số từ 4 byte đọc từ SRAM mỗi lần suy luận:
+
+| | 3×3 | 4×4 | 6×5 | 6×8 | 7×7 | 8×8 |
 |---|---:|---:|---:|---:|---:|---:|
-| 3×3 | 18 715 | 18 683 | +0.2 % | 211.1 | 210.19 | +0.4 % |
-| 6×8 | 41 974 | 43 221 | −2.9 % | 344.0 | 360.10 | −4.5 % |
-| 7×7 | 42 571 | 41 353 | +2.9 % | 347.5 | 332.17 | +4.6 % |
+| ECG, ifmap | 140 617 | 101 936 | 85 325 | 50 972 | 64 163 | 50 972 |
+| ECG, trọng số | 180 576 | 105 168 | 69 792 | 69 792 | 66 720 | 53 960 |
+| PPG v1, ifmap | 105 785 | 77 216 | 66 029 | 38 612 | 47 879 | 38 612 |
+| PPG v1, trọng số | 142 632 | 77 352 | 54 392 | 54 392 | 52 088 | 38 952 |
 
-*Bảng 7. Model sau hiệu chuẩn so với Quartus. Nguồn: `run_perf --format csv` và Bảng 5.*
+RTL v0 khớp từng byte với bộ đếm trong mô phỏng: conv0 ở 3×3, 4×8, 7×7; conv1–conv3 ở 7×7; FC ở 3×3, 4×8, 7×7.
+Ví dụ v0 ở 7×7: conv1 đọc 152 640, conv2 182 400, conv3 174 208 byte. Không tính phần host nạp dữ liệu.
 
-**Số block M9K.** Bảng *Fitter RAM Summary* của bản 7×7 liệt kê 27 bộ nhớ, tổng 63 M9K:
+**Mức dùng SRAM.** Bảng [3] của `run_perf` in cho từng lớp:
 
-| Bộ nhớ RTL | Kích thước | Số lượng | M9K | Phụ thuộc |
-|---|---|---:|---:|---|
-| `u_ifmap_mem` bank 0/1 | 4096 × 8 | 2 | 8 | `ifmap_depth` |
-| `u_wgt_mem` bank 0/1 | 16384 × 8 | 2 | 32 | `wgt_depth` |
-| `bias_mem` | 256 × 32 | 1 | 1 | `bias_depth` |
-| `preshift_mem`, `shift_mem` ×2 | 64 × 8 | 3 | 3 | cố định |
-| FIFO lane `ifmap_feeder` | 1024 × 8 | R = 7 | 7 | R, `feeder_depth` |
-| FIFO lane `weight_feeder` | 1024 × 8 | C = 7 | 7 | C, `feeder_depth` |
-| Trễ skew lane ifmap 2..6 (`altshift_taps`) | 2–5 × 6–22 bit | R − 2 = 5 | 5 | R |
-| **Tổng** | | 27 | **63** | |
+- `IFMAP%`, `WGT%`, `FIFO%` là sức chứa: vùng lớn hơn trong vùng vào và vùng ra so với một bank ifmap; trọng số so với một bank trọng số; một cửa sổ so với FIFO.
+- `IFMAP rd%`, `WGT rd%` là thời gian bận của cổng đọc: số lần đọc chia số chu kỳ của lớp. Gần 100 % nghĩa là băng thông SRAM sắp thành điểm nghẽn.
 
-*Bảng 8. Phân bổ M9K của bản 7×7. Nguồn: `cnn1d.fit.rpt`, mục Fitter RAM Summary.*
+Ví dụ ECG ở 6×8: bank ifmap dùng nhiều nhất 73.4 %, bank trọng số 75.0 %, FIFO 9.4 %. Cổng đọc ifmap bận 62.2 % thời gian, cổng đọc trọng số 85.1 %.
 
-- Mỗi bộ nhớ chiếm ít nhất 1 M9K dù rất nhỏ (thanh ghi trễ skew chỉ 6–132 bit vẫn tốn nguyên 1 block).
-- Bản 3×3 chỉ có memory bits trong summary: 386 560 bit = 9 728 (bias + RAM nhỏ) + 327 680 (bank) + 6 × 8 192 (FIFO), tức 50 M9K và không có thanh ghi trễ nào bị đưa vào M9K. Model cho 51 (+1), vì luôn tính R − 2 block trễ skew. Việc Quartus có đưa thanh ghi trễ vào M9K hay không là heuristic của bước tổng hợp, nên model chọn trường hợp nhiều hơn.
-- Bản 6×8 không còn bảng RAM: model cho 62 M9K, chưa đối chiếu được.
-- Trong khoảng 1×1..9×9, số M9K từ 46 đến 69, luôn dưới 182 của 10M50, nên BRAM không phải ràng buộc chặn.
+### 5.5. ASIC sky130 `[Y]` (`--tech sky130`)
 
-Lưu ý khi dùng:
-- Theo bảng phân bổ theo khối của bản 7×7, riêng `pe_array` chiếm 16 197 LE (khoảng 331 LE/PE) và 69 mW. Phần còn lại của hệ số 596.4 LE/PE là logic tăng theo kích thước mảng nằm ngoài PE (partial-sum manager, scan mux, feeder).
-- 6×8 (48 PE) tốn nhiều LE hơn 7×7 (49 PE), nên LE còn phụ thuộc riêng vào số hàng/cột. Cần thêm bản build để fit dạng `a + b·PE + c·R + d·C`.
-- Công suất vectorless giả định mọi nút đảo 12.5 % suốt thời gian chạy. Mạch đang LOAD-BOUND (PE nghỉ khoảng 80 % chu kỳ) nên phần động nhiều khả năng bị ước lượng cao. Muốn chính xác hơn cần cho Power Analyzer đọc VCD/SAF từ mô phỏng gate-level.
-- Fmax 50.21–55.42 MHz, nên các tần số trên khoảng 50 MHz không dùng được; `run_perf` mặc định chặn ở `--fmax 50.21`.
+Số chu kỳ và lưu lượng giữ nguyên. Diện tích và năng lượng tính lại:
 
-### 5.4. Kiểm chứng lưu lượng SRAM bằng mô phỏng RTL
+$$A = a_0 + a_1\, RC + a_2\, (R + C) + N_{macro} \cdot 117\,647 \quad (\mu m^2)$$
 
-Bản sao của `tb_tile_timing` (conv0..conv3) và `tb_fc_layers` (fc1, fc2) được thêm bộ đếm chỉ đọc tín hiệu, không sửa RTL: số chu kỳ có `ifmap_ld_rd_en`, `wgt_sram_rd_en`, `o_bias_rd_en` (đọc) và `wr_en_w`, `pad_wr_en`, `pack_wr_en`, `i32_wr_en`, `pred_wr_en` (ghi vào SRAM ifmap). Chạy bằng Icarus Verilog; mọi lần chạy đều `ALL TESTS PASSED` (output khớp golden).
+| RTL | $a_0$ | $a_1$ | $a_2$ | Số macro SRAM 4 KB |
+|---|---:|---:|---:|---|
+| v2 | 190 635 | 9 671.2 | 5 517.4 | `11 + (R + C)` khi `B` = 4, `13 + 2 (R + C)` khi `B` = 8 |
+| v1 | 187 454 | 9 676.5 | 5 863.2 | `4B + 1 + (R + C) * B / 4`, với `B` = 4 hoặc 8 |
+| v0 | 170 232 | 9 335.2 | 5 068.6 | `11 + ⌈R / 4⌉ + ⌈C / 4⌉` |
 
-| Layer | Mảng | Đọc (model) | Đọc (mô phỏng) | Ghi (model) | Ghi (mô phỏng) |
-|---|---|---:|---:|---:|---:|
-| conv0 | 3×3 | 46 800 | 46 800 | 2 944 | 2 944 |
-| conv0 | 4×8 | 20 880 | 20 880 | 2 944 | 2 944 |
-| conv0 | 7×7 | 18 120 | 18 120 | 2 944 | 2 944 |
-| conv1 | 7×7 | 152 640 | 152 640 | 2 944 | 2 944 |
-| conv2 | 7×7 | 182 400 | 182 400 | 3 008 | 3 008 |
-| conv3 | 7×7 | 174 208 | 174 208 | 0 | 0 |
-| fc1 | 3×3 | 4 548 | 4 548 | 232 | 232 |
-| fc1 | 4×8 | 3 120 | 3 120 | 232 | 232 |
-| fc1 | 7×7 | 3 324 | 3 324 | 232 | 232 |
-| fc2 | 3×3 | 208 | 208 | 17 | 17 |
-| fc2 | 4×8 | 176 | 176 | 17 | 17 |
-| fc2 | 7×7 | 176 | 176 | 17 | 17 |
+| RTL | Mảng | Logic đo (mm²) | Công thức lệch | Số macro | SRAM (mm²) | Tổng theo công thức (mm²) | Flip-flop |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **v2** | 3×3 | 0.310 | +0.21 % | 17 | 2.000 | 2.311 | 5 276 |
+| **v2** | 4×4 | 0.390 | −0.22 % | 19 | 2.235 | 2.625 | 6 605 |
+| **v2** | 6×5 | 0.546 | −0.77 % | 35 | 4.118 | 4.659 | 9 232 |
+| **v2** | 7×7 | 0.740 | +0.18 % | 41 | 4.824 | 5.565 | 12 665 |
+| **v2** | 8×4 | 0.563 | +0.59 % | 37 | 4.353 | 4.919 | 9 658 |
+| **v2** | 6×8 | 0.735 | −0.43 % (kiểm, không dùng để khớp) | 41 | 4.824 | 5.556 | 12 571 |
+| v1 | 3×3 | 0.309 | +0.10 % | 23 | 2.706 | 3.016 | 5 277 |
+| v1 | 4×4 | 0.389 | +0.03 % | 25 | 2.941 | 3.330 | 6 600 |
+| v1 | 6×5 | 0.547 | −0.89 % | 55 | 6.471 | 7.013 | 9 227 |
+| v1 | 7×7 | 0.742 | +0.24 % | 61 | 7.176 | 7.920 | 12 648 |
+| v1 | 8×4 | 0.565 | +0.51 % | 57 | 6.706 | 7.273 | 9 649 |
+| v1 | 6×8 | 0.736 | −0.28 % (kiểm, không dùng để khớp) | 61 | 7.176 | 7.910 | 12 554 |
+| v0 | 3×3 | 0.285 | fit | 13 | 1.529 | 1.814 | 4 818 |
+| v0 | 6×5 | 0.506 | fit | 15 | 1.765 | 2.271 | 8 614 |
+| v0 | 7×7 | 0.699 | fit | 15 | 1.765 | 2.463 | 11 986 |
+| v0 | 6×8 | 0.692 | −0.41 % | 15 | 1.765 | 2.454 | 11 862 |
+| v0 | 8×4 | 0.523 | +1.23 % | 14 | 1.647 | 2.177 | 9 057 |
 
-*Bảng 9. Byte đọc / ghi SRAM mỗi lần suy luận, model so với bộ đếm trong mô phỏng RTL. Nguồn: `run_perf` (`eval_layer`) và log mô phỏng ngày 2026-12-12; fc1, fc2 lặp 4 nhịp cho cùng kết quả.*
+**SRAM của v1 lớn vì cách chia bank, không phải vì cần nhiều chỗ chứa hơn.** Mỗi bank ifmap và trọng số chia thành `B` mảnh rộng 1 byte, mỗi mảnh có địa chỉ riêng để đọc được từ vị trí bất kỳ. Mỗi mảnh vì thế chiếm trọn một macro 4 KB, dù chỉ chứa 512 B tới 4 KB. Mỗi lane FIFO rộng `B` byte cũng cần `B / 4` macro riêng.
 
-- Số byte ghi của conv0..conv2 (2 944 / 2 944 / 3 008) cũng trùng số byte mà testbench gốc so với golden (output đã đệm).
-- Công thức cũ (`out_len·cin·col_tiles + cout·k_len·row_tiles`) bỏ sót việc loader đọc lại cả cửa sổ K = Kw·Cin cho mỗi vị trí output, nên thấp hơn thực tế: 6×5 cũ 374.1 KB, mới 621.2 KB mỗi lần suy luận.
+**v2 bỏ cách chia đó**: mỗi macro chứa 4 byte liền nhau, nên ifmap và trọng số chỉ cần 10 macro (`B` = 4) hoặc 12 macro (`B` = 8) thay vì 16 và 32. Phần còn lại là FIFO.
 
----
+| Hệ số năng lượng | Giá trị |
+|---|---|
+| Đọc, ghi, chờ một macro 4 KB (`CF_SRAM_1024x32`) | 155.13 pJ, 139.90 pJ, 0.347 pJ mỗi chu kỳ |
+| Một flip-flop, chưa gồm cây xung nhịp | 0.044 pJ mỗi chu kỳ |
+| Mạch tổ hợp, chia đều cho số MAC | 4.5 pJ mỗi MAC |
+| Rò của logic | 152 nW |
+| Cây xung nhịp, dây nối | `chua do`, chờ layout |
 
-## 6. Tham chiếu CLI các công cụ
+Ba dòng về logic đo bằng OpenSTA trên netlist RTL v1 chạy mạng ECG. Flip-flop: 0.0442 pJ ở 3×3, 0.0444 pJ ở 4×4. Mạch tổ hợp: 5.0 và 4.0 pJ mỗi MAC, nên số 4.5 có thể lệch 12 %; phần này chỉ chiếm 3–5 % tổng.
 
-### 6.1. `scripts/run_timing.sh` (`model/test/run_timing.cpp`)
+| ECG, µJ mỗi nhịp | SRAM | FIFO | Chờ | Flip-flop | Mạch tổ hợp | Tổng tối thiểu |
+|---|---:|---:|---:|---:|---:|---:|
+| v1, 4×4 | 129.7 | 60.7 | 0.6 | 33.2 | 7.2 | 231.3 |
+| **v2, 4×4** | 34.2 | 61.1 | 0.5 | 33.4 | 7.2 | **136.5** |
 
-| Tùy chọn | Mặc định | Chức năng |
+- "Tối thiểu" vì chưa có cây xung nhịp và dây nối.
+- v2 đọc ifmap và trọng số ít hơn 4 lần. Phần lớn nhất còn lại là FIFO.
+- FIFO của v1, v2 tốn ít hơn v0 vì mỗi từ chỉ đọc một lần rồi tách ra từng byte.
+- Giả định của v0: 4 FIFO dùng chung một macro, RTL chưa làm vậy.
+- Giả định của cả ba: macro chỉ có một cổng, trong khi FIFO của RTL có thể đọc và ghi cùng một chu kỳ. Làm thật phải có macro hai cổng hoặc mạch phân xử.
+- Tổng hợp bằng `scripts/synth_sky130.sh`, góc tt 25 °C 1.8 V, 50 MHz. Chưa có dây nối, cây xung nhịp và chân chip.
+
+## 6. Tùy chọn dòng lệnh
+
+**`scripts/run_timing.sh`**
+
+| Tùy chọn | Mặc định | Tác dụng |
 |---|---|---|
-| `--array RxC[,RxC,...]` | `7x7` | Chọn một hoặc nhiều mảng PE (có thể lặp lại cờ nhiều lần) |
-| `--clk MHZ` | `50` | Xung nhịp dùng để quy đổi chu kỳ sang `ms` |
-| `--bpc W` | `1` | Ghi đè `load_bpc = W` (byte/chu kỳ) |
-| `--overlap` | tắt | Bật chế độ nạp chồng tính (`overlap = 1`) |
-| `--set KEY=VAL` | — | Đổi trực tiếp một hệ số trong `TimingProfile` |
-| `--keys` | — | Liệt kê tất cả `KEY` và giá trị hiện tại rồi thoát |
-| `--detail` | tắt | In thêm bảng phân rã 9 pha (8 pha + `xs`) cho từng nhóm `TileShape` |
-| `--sweep` | tắt | Chỉ in 1 dòng tổng cho mỗi mảng để so sánh nhanh |
-| `--format text\|md\|csv` | `text` | Định dạng xuất màn hình (`table_print.h`) |
-| `--csv FILE` | — | Ghi song song bảng layer dạng CSV thô ra file |
+| `--array RxC[,RxC]` | `7x7` | Các mảng cần tính |
+| `--detail` | tắt | In từng pha của từng nhóm ô |
+| `--sweep` | tắt | Mỗi mảng một dòng |
+| `--set KEY=VAL`, `--keys` | | Đổi một hệ số; liệt kê hệ số |
+| `--rtl v2\|v1\|v0` | `v2` | Phiên bản RTL; đặt trước các tùy chọn đổi hệ số |
+| `--bpc W`, `--stream` | theo `--rtl` | Thử độ rộng đọc khác; bật chạy gối nhau |
+| `--clk MHZ` | `50` | Xung nhịp |
+| `--format text\|md\|csv`, `--csv FILE` | `text` | Định dạng in, ghi thêm file CSV |
 
-*Ghi chú:* Khi `TimingProfile` giữ nguyên `PROFILE_RTL_V1`, `run_timing` tự động đối chiếu với bảng `REFS[]` và hiện thêm cột số đo thực tế (`Do`) cùng sai lệch.
+**`scripts/run_perf.sh`** (thêm `MODEL=ppg` phía trước để tính mạng PPG)
 
-### 6.2. `scripts/run_perf.sh` (`model/perf/src/main_eval.cpp`)
+Mạng PPG mặc định là `ppg_v1`, có dilation nên chỉ chạy được từ RTL v1 trở đi. Muốn tính PPG trên RTL v0 thì sinh lại code từ `ml/export/ppg_v0` bằng `gen_c_model.py` (xem [model/README.md](../../model/README.md)).
 
-| Tùy chọn | Mặc định | Chức năng |
+| Tùy chọn | Mặc định | Tác dụng |
 |---|---|---|
-| `--format text\|md\|csv` | `text` | Ở `text`/`md` in 4 phần: `[1] HARDWARE DECISION` (quét mảng `1×1..9×9` × tần số theo ràng buộc, chỉ in cấu hình đạt; bảng OPTIONS theo 7 mục tiêu; WINNER), `[2] METRIC DASHBOARD` và `[3] PER-LAYER DETAIL` của WINNER, `[4] SUMMARY` (kết luận, mức tin cậy, lệnh chạy lại). Ở `csv` chỉ xuất bảng quét đủ ứng viên, cột `check` ghi `PASS` hoặc lý do trượt. |
-| `--freqs F1,F2,...` | `50` | Danh sách tần số (MHz) để quét, tối đa 8. Mặc định chỉ 50 MHz vì đó là tần số duy nhất đã chạy trên board. |
-| `--lat-max MS` | `10` | Latency tối đa mỗi lần suy luận. |
-| `--fps-min N` | `0` | Throughput tối thiểu (inf/s). |
-| `--pwr-max MW` | `1000` | Công suất tối đa (mW), dùng số `[Q]`. |
-| `--lut-max N` | `44784` | Số logic element tối đa, mặc định 90 % của 49 760 LE (10M50) để chừa chỗ route. Dùng số `[Q]`. |
-| `--dsp-max N` | `288` | Số bộ nhân 9-bit tối đa của 10M50. |
-| `--bram-max N` | `182` | Số block M9K tối đa của 10M50. |
-| `--ifmap-depth N` | `4096` | Byte mỗi bank IFMAP (1..65535). Đổi cả số M9K; nhỏ hơn đỉnh của mạng thì mọi cấu hình trượt `ifmap`. |
-| `--fmax MHZ` | `50.21` | Tần số tối đa; mặc định là fmax nhỏ nhất trong 3 bản build (7×7). Ứng viên vượt bị đánh dấu `fmax`. |
-| `--objective KEY` | `minpe` | Mục tiêu chọn WINNER: `minpe` (đạt ràng buộc với ít PE nhất), `lat`, `fps`, `pwr`, `eeff`, `aeff`, `smart` (đạt latency, công suất nhỏ nhất). |
+| `--rtl v2\|v1\|v0` | `v2` | Phiên bản RTL |
+| `--tech fpga\|sky130` | `fpga` | Công nghệ |
+| `--objective KEY` | `smart` | `smart` cân bằng thời gian và diện tích (mục 6.1), `minpe` ít PE nhất, `lat`, `fps`, `pwr`, `eeff`, `aeff` |
+| `--lat-max MS` | ECG 30, PPG 200 | Thời gian tối đa một lần suy luận (mục 6.2) |
+| `--fps-min N`, `--pwr-max MW` | không đặt | Ràng buộc thêm khi cần |
+| `--lut-max`, `--dsp-max`, `--bram-max` | 44 784, 288, 182 | Giới hạn của 10M50, chỉ dùng với `fpga` |
+| `--area-max MM2` | 5 | Giới hạn diện tích, chỉ dùng với `sky130` |
+| `--freqs F1,F2` | `50` | Các tần số cần quét |
+| `--fmax MHZ` | không có; `sky130` 125 | Tự đặt trần tần số. 125 MHz là giới hạn của macro SRAM |
+| `--ifmap-depth N` | `4096` | Byte mỗi bank ifmap |
+| `--format text\|md\|csv` | `text` | CSV in đủ ứng viên, cột `check` ghi lý do trượt |
 
-Mục tiêu mặc định `minpe` chỉ dựa trên số đã kiểm chứng: số PE là số đếm, latency khớp RTL/board. Các mục tiêu `pwr`, `eeff`, `aeff`, `smart` xếp hạng theo ước lượng `[Q]` (LE, công suất); bảng OPTIONS đánh dấu chúng bằng `(*)` và phần SUMMARY ghi chú khi chọn chúng. SUMMARY cũng báo khi WINNER là mảng chưa đo (ngoại suy công thức) hoặc tần số khác 50 MHz (chưa chạy trên board).
+`minpe` chỉ dựa trên số `[V]`. Các mục tiêu theo công suất và diện tích dựa trên ước lượng `[Q]`.
 
-Cột `Src` của dashboard: `[V]` khớp RTL/board từng chu kỳ, `[D]` suy ra từ `[V]`, `[Q]` fit từ báo cáo Quartus của 3 bản build (mục 5.3), `[A]` mô hình phân tích chưa hiệu chuẩn, `[S]` spec.
+Bảng [1] chỉ in mảng đáng xem: mảng không bị mảng nào cùng tần số hơn ở cả thời gian lẫn diện tích, và mảng tốt nhất theo từng mục tiêu. Cột `Best for` ghi tên mục tiêu. Đủ mọi mảng thì dùng `--format csv`.
 
----
+`PE util` là phần thời gian các PE thật sự nhân cộng: `số MAC / (số PE * số chu kỳ)`.
 
-## 7. Giới hạn hiện tại & Các điểm cần hoàn thiện tiếp
+### 6.1. Cách chọn `smart`
 
-Người dùng cần nắm rõ 4 giới hạn kỹ thuật sau khi dùng số liệu từ `model/perf/` cho báo cáo hoặc quyết định thiết kế:
+Trong các mảng đạt ràng buộc, chọn mảng có điểm nhỏ nhất. Thời gian và diện tích nặng ngang nhau:
 
-1. **`--bpc` / `--overlap` và FC có `pad_next` chưa được đối chiếu RTL:**
-   - FC giờ dùng chung công thức pha với conv nên `--bpc`, `--overlap` cũng tác động lên FC, nhưng cả hai chế độ đều là giả định cải tiến, chưa có RTL để đo.
-   - `layer_cycles` không cộng phần đệm `2 · pad_next · cout` cho FC. RTL có đường `L_GSWAP → L_PAD`, nhưng W1 có `pad_next = 0` ở cả fc1 và fc2 nên chưa đo được trường hợp này.
-2. **Kiểm tra an toàn khi `lp->n_shapes == 0` (`timing_model.cpp:42-43`):**
-   - Hiện `layer_cycles` đọc `lp->shapes[0].kind` trước khi kiểm tra `lp->n_shapes > 0`; dù `shapes[4]` đã zero-init trong `plan_layer`, nên đảo thứ tự kiểm tra để chặt chẽ hơn.
-3. **Bộ nhớ:**
-   - `check_layer_fit` đã kiểm tra tràn bank IFMAP (mục 5.2). Công thức theo địa chỉ RTL; chưa có testbench cố ý cho tràn để xem RTL ghi đè.
-   - Lưu lượng SRAM đã khớp mô phỏng RTL (mục 5.4); chưa tính phần host nạp dữ liệu qua UART.
-4. **Diện tích & công suất mới hiệu chuẩn từ 3 bản build (`[Q]`, mục 5.3):**
-   - LE lệch tối đa 2.9 %, công suất tối đa 6.6 % so với Quartus. Các mảng khác 3×3, 6×8, 7×7 là ngoại suy tuyến tính theo số PE.
-   - Công suất là số vectorless độ tin cậy "Low", chưa phải số đo trên board hay từ toggle mô phỏng.
-   - Số M9K khớp 7×7 (63), lệch +1 ở 3×3, chưa đối chiếu được ở 6×8.
-   - Lưu lượng SRAM vẫn là ước lượng `[A]`.
+$$\text{điểm} = \frac{\ln T}{\ln (T_{max} / T_{min})} + \frac{\ln A}{\ln (A_{max} / A_{min})}$$
+
+- `T` là thời gian một lần suy luận, `A` là LE (FPGA) hoặc mm² (sky130).
+- Bốn giá trị max, min lấy trên **mọi mảng chạy được mạng và vừa chip**, không theo `--lat-max` hay `--lut-max`. Ràng buộc chỉ loại bớt ứng viên, nên siết dần thì kết quả lên dần từng bậc, không nhảy qua lại.
+- Công suất không tham gia: nó gần như đi theo diện tích, và số hiện có còn kém tin cậy.
+
+Kết quả với ECG, 50 MHz, giống nhau ở RTL v1 và v2:
+
+| `--lat-max` (ms) | 30 đến 2.5 | 2 và 1.5 | 1.3 | 1.2 | 1.1 | 1 | 0.9 |
+|---|---|---|---|---|---|---|---|
+| Mảng được chọn | 4×4 | 6×4 | 6×5 | 4×8 | 6×6 | 6×7 | 6×8 |
+
+4×4 thắng vì từ 4×3 lên 4×4 tốn thêm 9 % LE mà nhanh hơn 37 %, còn lên bậc kế (6×3) tốn thêm 17 % LE mà chỉ nhanh hơn 14 %: mảng có cạnh trên 4 phải đọc SRAM 8 byte thay vì 4.
+**4×4 và 4×3 gần như hòa.** Đã build cả hai, trên v1 là 23 773 và 21 431 LE. `run_perf` tính LE của mọi mảng bằng công thức nên chọn 4×4; công thức đoán 4×4 thấp hơn thật 1.1 %. Nếu thay bằng LE thật thì 4×3 nhỉnh hơn, cách biệt chỉ tương đương 0.2 % LE với ECG và 0.5 % với PPG, nhỏ hơn sai số của công thức. Chọn giữa hai mảng này nên dựa vào nhu cầu: 4×4 nhanh hơn 37 %, tốn thêm 11 % LE. Về năng lượng trên FPGA thì 4×4 hơn rõ: 596 so với 776 µJ mỗi nhịp, ít hơn 23 %.
+
+### 6.2. Cơ sở của ràng buộc mặc định
+
+| Ràng buộc | Giá trị | Cơ sở |
+|---|---|---|
+| Thời gian, ECG | 30 ms mỗi nhịp | Mỗi nhịp một lần suy luận. Giả định nhịp nhanh nhất 220 lần/phút, tức 273 ms; chip chỉ thức khoảng 10 % thời gian |
+| Thời gian, PPG | 200 ms mỗi cửa sổ | Cửa sổ trượt 2 s, cùng mốc thời gian thực 2 s của Burrello 2022; cũng thức 10 % |
+| LE | 44 784 | 90 % của 10M50, chừa chỗ để đặt và nối dây |
+| Bộ nhân, M9K | 288, 182 | Toàn bộ chip |
+| Diện tích sky130 | 5 mm² | Ngân sách cả SoC ở 130 nm. Chip MLEM của Sauter 2025 cũng ở 130 nm: 5 mm², 350 kGE. CNN1D phải nhỏ hơn số này |
+| Năng lượng sky130, ECG | đích 15 µJ mỗi nhịp | Cận trên của đích 5–15 µJ. Chỉ đối chiếu, không loại mảng nào |
+
+- Để so sánh: các thiết bị đeo trong bài tham khảo mất 55.7 ms (Burrello 2022), 93.1 ms (Liu J. 2023), 95.5 ms (Rahman 2026) cho một lần suy luận.
+- **Không đặt giới hạn công suất.** Riêng phần tĩnh của MAX 10 đã 90.9 mW, cao hơn cả thiết bị đeo (8.55 mW ở Rahman 2026), nên công suất trên FPGA không nói lên chip có đạt đích hay không.
+- Mạng khác ECG và PPG dùng 30 ms cho tới khi thêm dòng của nó vào bảng `WORKLOADS` trong `main_eval.cpp`.
+
+Với các ràng buộc này và `smart`, cả ECG và PPG, cả FPGA và sky130 đều chọn 4×4. Trên sky130, RTL v1 chỉ còn 8 mảng dưới 5 mm², đều có hai cạnh từ 4 trở xuống: mảng lớn hơn phải có ít nhất 45 macro SRAM, riêng SRAM đã 5.3 mm². RTL v2 có 38 mảng đạt, lớn nhất là 6×6.
+
+**Đích năng lượng chưa đạt.** Ở 4×4, RTL v2 tốn ít nhất 136 µJ mỗi nhịp, gấp 9 lần đích, chưa kể cây xung nhịp và dây nối; RTL v1 là 231 µJ. Với 155 pJ một lần đọc macro, 15 µJ chỉ đủ khoảng 97 nghìn lần truy cập. RTL v1 cần 1.25 triệu lần, RTL v2 cần 0.64 triệu: SRAM 0.22 triệu, FIFO 0.41 triệu. Bước giảm kế tiếp phải nhắm vào FIFO.
+
+## 7. Giới hạn
+
+- RTL v1 và v2 chưa chạy trên board.
+- Độ rộng đọc khác 4, 8, 16 byte (`--bpc`) và FC có `pad_next > 0` chưa được đối chiếu với RTL.
+- Công suất chưa đo trên board.
+- sky130 chưa có năng lượng của cây xung nhịp và dây nối, nên năng lượng, công suất chỉ là cận dưới.
+- Các hình `perf_*.png` lấy số từ RTL v0 (`run_timing --rtl v0 --array 7x7 --detail`).
