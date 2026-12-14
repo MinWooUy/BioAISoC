@@ -5,6 +5,11 @@
     sim_ecg.exe <thư mục golden>                 như trên, bộ golden khác
     sim_ecg.exe <thư mục golden> <đoạn> ...      MỌI mẫu của các đoạn được liệt kê
 
+  Tùy chọn gỡ lỗi, đặt ở đâu cũng được:
+    --layers         in cấu hình từng lớp
+    --sample N       chỉ chạy mẫu thứ N (từ 0) của đoạn
+    --dump THU_MUC   ghi số trung gian của từng lớp ra file (xem debug.h), rồi so bằng common/compare.py
+
   Mô hình (ECG hay PPG) chọn lúc biên dịch bằng -Imodel/ecg/generated hoặc -Imodel/ppg/generated.
   Mỗi mẫu so: pool0..pool2, gap, fc1, đầu ra int32 và argmax (nếu có). Mã thoát: 0 PASS, 1 FAIL.
 */
@@ -12,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hw_contract.h"
+#include "debug.h"
 #include "model_graph.h"
 
 void run_layer_ref(
@@ -22,12 +28,13 @@ void run_layer_ref(
   int8_t* out_fmap, 
   uint16_t* out_gap, 
   int32_t* out_i32, 
-  uint8_t* out_pred
+  uint8_t* out_pred,
+  int32_t* out_acc
 );
 
 // Tên đoạn và tên mảng golden của từng mô hình
 #ifdef PPG_GRAPH_H
-  #define GOLDEN_DIR_DEFAULT "ml/export/ppg_v0/golden"
+  #define GOLDEN_DIR_DEFAULT "ml/export/ppg_v1/golden"
   #define SEGMENT_DEFAULT "s07_sitting_128"
   #define UNIT "win"
   #define NAME_X "x_q"
@@ -43,9 +50,12 @@ void run_layer_ref(
 #define FMAP_MAX 8192   // byte của một feature map (đã đệm)
 #define COUT_MAX 64
 #define OUT_MAX 8       // số đầu ra int32 tối đa
+#define ACC_MAX (512 * COUT_MAX)   // số giá trị acc của một lớp: out_len * cout
 #define N_CONV 4
 
 static const char* g_golden_dir = GOLDEN_DIR_DEFAULT;
+static const char* g_dump_dir = NULL;   // --dump
+static int g_sample = -1;               // --sample, -1 = không chọn riêng
 
 // Đọc cả file <golden>/<đoạn>_<đơn vị>_<tên>.bin; trả về bộ đệm (gọi free), số byte ghi vào *bytes
 static void* read_golden(const char* segment, const char* name, size_t* bytes){
@@ -108,6 +118,13 @@ static int count_diff_i8(const char* layer, int sample, const int8_t* got, const
   return diff;
 }
 
+// Đầu ra của một lớp theo đúng thứ tự byte trong SRAM của RTL: int32 rồi tới argmax. Trả về số byte
+static size_t pack_output(uint8_t* dst, const int32_t* out, int n, int has_pred, uint8_t pred){
+  memcpy(dst, out, n * sizeof(int32_t));   // máy little-endian, giống RTL
+  if(has_pred) dst[n * sizeof(int32_t)] = pred;
+  return n * sizeof(int32_t) + has_pred;
+}
+
 // Chạy các mẫu đầu của một đoạn (max_samples = 0: tất cả). Trả về tổng số phần tử lệch.
 static int run_segment(const char* segment, int max_samples, int* n_samples){
   const LayerConfig* first = &MODEL_LAYERS[0];
@@ -119,7 +136,13 @@ static int run_segment(const char* segment, int max_samples, int* n_samples){
   size_t bytes;
   int8_t* gold_x = (int8_t*)read_golden(segment, NAME_X, &bytes);
   int n = (int)(bytes / x_bytes);
+  if(g_sample >= n){
+    fprintf(stderr, "%s chi co %d mau\n", segment, n);
+    exit(1);
+  }
   if(max_samples > 0 && n > max_samples) n = max_samples;
+  const int start = g_sample >= 0 ? g_sample : 0;
+  if(g_sample >= 0) n = g_sample + 1;
   int8_t* gold_pool[N_CONV - 1];
   gold_pool[0] = (int8_t*)read_golden(segment, "pool0", &bytes);
   gold_pool[1] = (int8_t*)read_golden(segment, "pool1", &bytes);
@@ -135,30 +158,54 @@ static int run_segment(const char* segment, int max_samples, int* n_samples){
 #endif
 
   static int8_t buf_a[FMAP_MAX], buf_b[FMAP_MAX], want[FMAP_MAX];
-  static uint16_t gap[COUT_MAX];
+  static uint16_t gap[COUT_MAX], want_gap[COUT_MAX];
+  static int32_t acc[ACC_MAX];
+  uint8_t packed[OUT_MAX * sizeof(int32_t) + 1];
   const int8_t zero_aux[8] = {0};
   int32_t out[OUT_MAX] = {0};
   uint8_t pred = 0;
   int total_diff = 0;
 
-  for(int s = 0; s < n; s++){
+  for(int s = start; s < n; s++){
     const int8_t* aux = gold_aux ? &gold_aux[s * fc1->aux_channels] : zero_aux;
     int8_t *in_p = buf_a, *out_p = buf_b;
     to_channel_last(&gold_x[s * x_bytes], in_p, first->cin, first->out_len, first->dilation * (first->kw / 2));
 
     for(int i = 0; i < MODEL_NUM_LAYERS; i++){
       const LayerConfig* L = &MODEL_LAYERS[i];
-      run_layer_ref(L, in_p, gap, aux, out_p, gap, out, &pred);
+      run_layer_ref(L, in_p, gap, aux, out_p, gap, out, &pred, acc);
+      const void *got_p = out_p, *want_p = want;   // đầu ra và golden của lớp này, cùng bố trí byte
+      size_t out_bytes = L->cout;
 
       if(i < N_CONV - 1){
         int len = L->out_len / 2;
         to_channel_last(&gold_pool[i][s * L->cout * len], want, L->cout, len, L->pad_next);
-        total_diff += count_diff_i8(L->name, s, out_p, want, (len + 2 * L->pad_next) * L->cout);
+        out_bytes = (size_t)(len + 2 * L->pad_next) * L->cout;
+        total_diff += count_diff_i8(L->name, s, out_p, want, (int)out_bytes);
       }else if(i == N_CONV - 1){
-        for(int c = 0; c < L->cout; c++)
-          total_diff += (gap[c] != gold_gap[s * L->cout + c]);
+        for(int c = 0; c < L->cout; c++){
+          want_gap[c] = (uint16_t)gold_gap[s * L->cout + c];
+          total_diff += (gap[c] != want_gap[c]);
+        }
+        got_p = gap;
+        want_p = want_gap;
+        out_bytes = L->cout * sizeof(uint16_t);
       }else if(i == N_CONV){
+        want_p = &gold_fc1[s * L->cout];
         total_diff += count_diff_i8(L->name, s, out_p, &gold_fc1[s * L->cout], L->cout);
+      }
+      if(g_dump_dir){
+        if(i < N_CONV + 1){
+          dbg_dump(g_dump_dir, "c", s, i, "out", got_p, out_bytes);
+          dbg_dump(g_dump_dir, "golden", s, i, "out", want_p, out_bytes);
+        }else{
+          out_bytes = pack_output(packed, out, L->cout, has_pred, pred);
+          dbg_dump(g_dump_dir, "c", s, i, "out", packed, out_bytes);
+          pack_output(packed, &gold_out[s * L->cout], L->cout, has_pred, has_pred ? (uint8_t)gold_pred[s] : 0);
+          dbg_dump(g_dump_dir, "golden", s, i, "out", packed, out_bytes);
+        }
+        int rows = (L->flags & F_ROW_COMBINE) ? 1 : L->out_len;   // FC1 ghép 3 hàng thành một
+        dbg_dump(g_dump_dir, "c", s, i, "acc", acc, (size_t)rows * L->cout * sizeof(int32_t));
       }
       int8_t* tmp = in_p;
       in_p = out_p;
@@ -169,7 +216,7 @@ static int run_segment(const char* segment, int max_samples, int* n_samples){
     for(int o = 0; o < fc2->cout; o++) total_diff += (out[o] != want_out[o]);
     if(has_pred) total_diff += (pred != (uint8_t)gold_pred[s]);
 
-    if(max_samples == 1){   // chế độ một mẫu: in giá trị để đọc bằng mắt
+    if(n - start == 1){   // chế độ một mẫu: in giá trị để đọc bằng mắt
       printf("C_REF out: [");
       for(int o = 0; o < fc2->cout; o++) printf("%s%d", o ? ", " : "", out[o]);
       printf("]  pred = %u\nGOLD  out: [", pred);
@@ -180,12 +227,35 @@ static int run_segment(const char* segment, int max_samples, int* n_samples){
 
   free(gold_x); free(gold_pool[0]); free(gold_pool[1]); free(gold_pool[2]);
   free(gold_gap); free(gold_fc1); free(gold_out); free(gold_pred); free(gold_aux);
-  *n_samples = n;
+  *n_samples = n - start;
   return total_diff;
 }
 
 int main(int argc, char** argv){
-  if(argc >= 2) g_golden_dir = argv[1];
+  // Tách tùy chọn -- khỏi danh sách; phần còn lại là <thư mục golden> <đoạn> ...
+  const char* names[64];
+  int n_names = 0;
+  for(int a = 1; a < argc; a++){
+    const int has_value = a + 1 < argc;
+    if(strcmp(argv[a], "--layers") == 0){
+      for(int i = -1; i < MODEL_NUM_LAYERS; i++) dbg_layer(stdout, i, i < 0 ? NULL : &MODEL_LAYERS[i]);
+    }else if(strcmp(argv[a], "--sample") == 0 && has_value){
+      g_sample = atoi(argv[++a]);
+    }else if(strcmp(argv[a], "--dump") == 0 && has_value){
+      g_dump_dir = argv[++a];
+    }else if(argv[a][0] == '-' || n_names == 64){
+      fprintf(stderr, "Tham so khong hop le: %s\n", argv[a]);
+      return 2;
+    }else{
+      names[n_names++] = argv[a];
+    }
+  }
+  if(n_names >= 1) g_golden_dir = names[0];
+  if(g_dump_dir && n_names > 2){   // tên file chỉ có số mẫu, nhiều đoạn sẽ ghi đè nhau
+    fprintf(stderr, "--dump chi dung voi mot doan\n");
+    return 2;
+  }
+  if(g_dump_dir) dbg_open(g_dump_dir, MODEL_LAYERS, MODEL_NUM_LAYERS);
 
   if(check_shift_contract()){
     printf("RESULT: FAIL (shift ngoai hop dong)\n");
@@ -193,13 +263,13 @@ int main(int argc, char** argv){
   }
 
   int total_diff = 0, total_samples = 0, n = 0;
-  if(argc <= 2){
+  if(n_names <= 1){
     total_diff = run_segment(SEGMENT_DEFAULT, 1, &n);
     total_samples = n;
   }else{
-    for(int a = 2; a < argc; a++){
-      int diff = run_segment(argv[a], 0, &n);
-      printf("%-20s %4d mau, %d phan tu lech\n", argv[a], n, diff);
+    for(int a = 1; a < n_names; a++){
+      int diff = run_segment(names[a], 0, &n);
+      printf("%-20s %4d mau, %d phan tu lech\n", names[a], n, diff);
       total_diff += diff;
       total_samples += n;
     }

@@ -3,8 +3,9 @@
 //
 //   --array 7x7[,4x4,...]  mảng PE cần chạy (mặc định 7x7); lặp lại cờ cũng được
 //   --clk MHZ              xung nhịp để đổi ra ms (mặc định 50)
-//   --bpc W                byte loader đọc mỗi chu kỳ (= --set load_bpc=W)
-//   --overlap              nạp chồng tính (= --set overlap=1)
+//   --rtl v2|v1|v0         phiên bản RTL (mặc định v2; v0 là bản đã chạy trên board)
+//   --bpc W                byte loader đọc mỗi chu kỳ (= --set load_bpc=W; 0 = theo cạnh lớn của mảng)
+//   --stream               các ô conv chạy gối nhau (= --set stream=1)
 //   --set KEY=VAL          đổi một hệ số của TimingProfile (xem --keys)
 //   --detail               in thêm bảng 9 pha của từng nhóm ô
 //   --sweep                chỉ in một dòng tổng cho mỗi mảng (để so nhiều mảng)
@@ -12,7 +13,7 @@
 //   --format text|md|csv   dạng output: text (mặc định), md (dán vào log/report), csv (pipe sang công cụ khác)
 //   --keys                 in danh sách hệ số và giá trị hiện tại
 //
-// Cột "Do" chỉ hiện khi profile chưa bị đổi: đó là số đo trên RTL hiện tại (main @ 7457648).
+// Cột "Do" chỉ hiện khi profile chưa bị đổi: đó là số đo trên đúng phiên bản RTL chọn bằng --rtl.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@ static const struct {
 	const char* note; 
 } KEYS[] = {
 	{"load_lat",    &TimingProfile::load_lat,    "do tre loader + FIFO"},
-	{"load_bpc",    &TimingProfile::load_bpc,    "byte loader doc moi chu ky (W)"},
+	{"load_bpc",    &TimingProfile::load_bpc,    "byte loader doc moi chu ky, 0: tu mang"},
 	{"launch",      &TimingProfile::launch,      "S_CORE_START"},
 	{"preload_c",   &TimingProfile::preload_c,   "preload = cu + preload_c"},
 	{"compute_c",   &TimingProfile::compute_c,   "compute = K + ru + cu + compute_c"},
@@ -36,10 +37,13 @@ static const struct {
 	{"write_c",     &TimingProfile::write_c,     "write = n_out + write_c"},
 	{"handshake",   &TimingProfile::handshake,   "commit + phat o ke"},
 	{"layer_close", &TimingProfile::layer_close, "dong layer (conv)"},
+	{"feed_c",      &TimingProfile::feed_c,      "stream: feeder ranh sau K + feed_c"},
+	{"back_c",      &TimingProfile::back_c,      "stream: phan du cua xa, hau xu ly, ghi"},
 	{"xs_per_col",  &TimingProfile::xs_per_col,  "FC: xs = xs_per_col * cu + xs_c"},
 	{"xs_c",        &TimingProfile::xs_c,        "FC: hang so cua pha xs"},
 	{"fc_close",    &TimingProfile::fc_close,    "ngoai cac o cua layer FC"},
-	{"gpack_rows",  &TimingProfile::gpack_rows,  "FC, F_GAP_IN: + gpack_rows*k_len"},
+	{"gpack_rows",  &TimingProfile::gpack_rows,  "FC, F_GAP_IN: + gpack_rows*k_len + 1"},
+	{"argmax_c",    &TimingProfile::argmax_c,    "FC, F_ARGMAX: L_PRED"},
 };
 static const int N_KEYS = (int)(sizeof(KEYS) / sizeof(KEYS[0]));
 
@@ -47,7 +51,7 @@ static bool set_key(TimingProfile* p, const char* kv){
 	const char* eq = strchr(kv, '=');
 	if(!eq) return false;
 	size_t n = (size_t)(eq - kv);
-	if(n == 7 && strncmp(kv, "overlap", 7) == 0){ p->overlap = atoi(eq + 1) != 0; return true; }
+	if(n == 6 && strncmp(kv, "stream", 6) == 0){ p->stream = atoi(eq + 1) != 0; return true; }
 	for(int i = 0; i < N_KEYS; i++){
 		if(strlen(KEYS[i].name) == n && strncmp(kv, KEYS[i].name, n) == 0){
 			p->*(KEYS[i].field) = (uint32_t)strtoul(eq + 1, NULL, 10);
@@ -72,32 +76,67 @@ static void print_keys(const TimingProfile* p, TblFormat fmt){
 		tbl_row(&t, &r);
 	}
 	tbl_row_clear(&r);
-	row_s(&r, 0, "overlap"); row_u(&r, 1, p->overlap ? 1 : 0); row_s(&r, 2, "1: nap chong tinh");
+	row_s(&r, 0, "stream"); row_u(&r, 1, p->stream ? 1 : 0); row_s(&r, 2, "1: cac o conv chay goi nhau");
 	tbl_row(&t, &r);
 	tbl_end(&t);
 }
 
 // 0 = chưa đo. Nguồn: board 7x7/6x8/3x3, tb_tile_timing LAST_LAYER=3 (4x4, 8x4),
 // tb_fc_layers (FC 3x3, 4x4, 8x4, 6x5). tot = tổng 6 layer đo trên board.
-// 6x5: mô phỏng dừng giữa conv3 (39/104 ô, từng ô lệch 0 chu kỳ) nên ô conv3 để 0.
 typedef struct { 
 	uint8_t r, c; 
 	uint64_t cyc[MODEL_NUM_LAYERS]; 
 	uint64_t tot; 
 	const char* src; 
 } Ref;
-static const Ref REFS[] = {
+static const Ref REFS_V0[] = {
 	{7, 7, {21429, 104379, 124603, 113321, 3137, 222}, 367091,  "board + tb_tile_timing"},
 	{4, 4, {29949, 161349, 194341, 194837, 3410, 219}, 0,       "tb_tile_timing (conv) + tb_fc_layers (FC)"},
 	{8, 4, {22929, 141669, 171877, 164117, 3442, 223}, 0,       "tb_tile_timing (conv) + tb_fc_layers (FC)"},
 	{3, 3, {0, 0, 0, 0, 3755, 274},                    1097565, "board (tong) + tb_fc_layers (FC)"},
 	{6, 8, {0, 0, 0, 0, 0, 0},                         347003,  "board (tong)"},
-	{6, 5, {25269, 130149, 143173, 0, 3396, 221},      0,       "tb_tile_timing (conv0-2) + tb_fc_layers (FC)"},
+	{6, 5, {25269, 130149, 143173, 144798, 3396, 221}, 447006,  "tb_tile_timing (conv) + tb_fc_layers (FC)"},
 };
 
+// RTL v1, cả 6 layer chạy trong tb_model_layers
+static const Ref REFS_V1[] = {
+	{3, 3, {13052, 80343, 96256, 63863, 2072, 178}, 255764, "tb_model_layers"},
+	{4, 4, {5148, 31141, 37791, 38238, 1778, 123},  114219, "tb_model_layers"},
+	{6, 5, {4895, 17174, 19165, 20263, 1449, 109},  63055,  "tb_model_layers"},
+	{6, 8, {3482, 10529, 12529, 12926, 1146, 109},  40721,  "tb_model_layers"},
+	{7, 7, {4897, 12335, 14798, 13711, 1249, 110},  47100,  "tb_model_layers"},
+	{8, 8, {3366, 8113, 10063, 9778, 1154, 111},    32585,  "tb_model_layers"},
+};
+
+// RTL v2, cả 6 layer chạy trong tb_model_layers
+static const Ref REFS_V2[] = {
+	{3, 3, {14492, 80343, 96256, 63863, 2072, 178}, 257204, "tb_model_layers"},
+	{4, 4, {5868, 31141, 37791, 38238, 1778, 123},  114939, "tb_model_layers"},
+	{6, 5, {4899, 17174, 19165, 20263, 1449, 109},  63059,  "tb_model_layers"},
+	{6, 8, {3488, 10529, 12529, 12926, 1146, 109},  40727,  "tb_model_layers"},
+	{7, 7, {4903, 12335, 14798, 13711, 1249, 110},  47106,  "tb_model_layers"},
+	{8, 8, {3372, 8113, 10063, 9778, 1154, 111},    32591,  "tb_model_layers"},
+};
+
+// Một phiên bản RTL: hệ số thời gian và số đo để so
+static const struct{
+	const char* key;      // giá trị của --rtl
+	const char* note;
+	TimingProfile prof;
+	const Ref* refs;
+	int n_refs;
+} RTLS[] = {
+	{"v2", "PROFILE_RTL_V2 (nhu v1, SRAM goi 4 byte mot tu)", PROFILE_RTL_V2, REFS_V2, sizeof(REFS_V2) / sizeof(REFS_V2[0])},
+	{"v1", "PROFILE_RTL_V1 (doc rong, conv chay goi nhau)",   PROFILE_RTL_V1, REFS_V1, sizeof(REFS_V1) / sizeof(REFS_V1[0])},
+	{"v0", "PROFILE_RTL_V0 (da chay tren board)",             PROFILE_RTL_V0, REFS_V0, sizeof(REFS_V0) / sizeof(REFS_V0[0])},
+};
+static const int N_RTLS = sizeof(RTLS) / sizeof(RTLS[0]);
+static int rtl = 0;       // chỉ số trong RTLS, đổi bằng --rtl
+
 static const Ref* find_ref(uint8_t r, uint8_t c){
-	for(size_t i = 0; i < sizeof(REFS) / sizeof(REFS[0]); i++)
-		if(REFS[i].r == r && REFS[i].c == c) return &REFS[i];
+	const Ref* refs = RTLS[rtl].refs;
+	for(int i = 0; i < RTLS[rtl].n_refs; i++)
+		if(refs[i].r == r && refs[i].c == c) return &refs[i];
 	return NULL;
 }
 
@@ -157,7 +196,7 @@ static LayerResult eval_one(const LayerConfig* L, const HwParams* hw, const Cost
 static const TblCol LAYER_COLS[] = {
 	{"Mang", 6, AL_LEFT, "array"},     {"Layer", 6, AL_LEFT, "layer"},   {"Loai", 7, AL_LEFT, "kind"},
 	{"So o", 6, AL_RIGHT, "tiles"},    {"Nhom", 4, AL_RIGHT, "groups"},  {"MAC", 9, AL_RIGHT, "macs"},
-	{"Chu ky", 10, AL_RIGHT, "cycles"},{"ms", 7, AL_RIGHT, "ms"},        {"Util%", 6, AL_RIGHT, "util_pct"},
+	{"Chu ky", 10, AL_RIGHT, "cycles"},{"ms", 7, AL_RIGHT, "ms"},        {"PE util%", 8, AL_RIGHT, "util_pct"},
 	{"Load%", 6, AL_RIGHT, "load_pct"},{"Do", 10, AL_RIGHT, "ref_cycles"},{"Lech%", 7, AL_RIGHT, "dev_pct"},
 };
 static const int N_LAYER_COLS = (int)(sizeof(LAYER_COLS) / sizeof(LAYER_COLS[0]));
@@ -174,8 +213,8 @@ static const int N_PHASE_COLS = (int)(sizeof(PHASE_COLS) / sizeof(PHASE_COLS[0])
 
 static const TblCol SWEEP_COLS[] = {
 	{"Mang", 6, AL_LEFT, "array"},       {"PE", 4, AL_RIGHT, "pes"},           {"Chu ky", 10, AL_RIGHT, "cycles"},
-	{"ms", 7, AL_RIGHT, "ms"},           {"Util%", 6, AL_RIGHT, "util_pct"},   {"Load%", 6, AL_RIGHT, "load_pct"},
-	{"so voi dau", 10, AL_RIGHT, "ratio_vs_first"}, {"Board do", 10, AL_RIGHT, "board_cycles"},
+	{"ms", 7, AL_RIGHT, "ms"},           {"PE util%", 8, AL_RIGHT, "util_pct"},   {"Load%", 6, AL_RIGHT, "load_pct"},
+	{"so voi dau", 10, AL_RIGHT, "ratio_vs_first"}, {"So do", 10, AL_RIGHT, "board_cycles"},
 	{"Lech%", 7, AL_RIGHT, "dev_pct"},
 };
 static const int N_SWEEP_COLS = (int)(sizeof(SWEEP_COLS) / sizeof(SWEEP_COLS[0]));
@@ -203,7 +242,7 @@ static void fill_layer_row(TblRow* row, const HwParams* hw, int i, const LayerRe
 	else  { row_dash(row, 10);  row_dash(row, 11); }
 }
 
-static void print_phase_table(const LayerResult* res, uint32_t R, const TimingProfile* p, TblFormat fmt){
+static void print_phase_table(const LayerResult* res, const HwParams* hw, const TimingProfile* p, TblFormat fmt){
 	Tbl t = tbl_make(PHASE_COLS, N_PHASE_COLS, fmt, stdout);
 	t.indent = 2;
 	tbl_subtitle(stdout, fmt, 2, "Chi tiet 9 pha cua tung nhom o (chu ky moi o)");
@@ -214,7 +253,7 @@ static void print_phase_table(const LayerResult* res, uint32_t R, const TimingPr
 		const LayerPlan* pl = &res[i].plan;
 		for(uint32_t j = 0; j < pl->n_shapes; j++){
 			const TileShape* s = &pl->shapes[j];
-			TilePhase ph = tile_phase(s, R, p);
+			TilePhase ph = tile_phase(s, hw, p);
 			bool fc = is_fc(s->kind);
 			any_fc |= fc;
 			uint32_t v[9] = {ph.load, ph.launch, ph.preload, ph.compute, ph.drain, ph.post, ph.xs, ph.write, ph.handshake};
@@ -238,11 +277,13 @@ static void print_phase_table(const LayerResult* res, uint32_t R, const TimingPr
 	if(any_fc)
 		tbl_note(stdout, fmt, 2, "FC: xs = %u*cu + %u (FSM xs), fc_i32 write = 0; layer FC cong them fc_close (%u) + gpack_rows*k_len (%u*k_len, khi F_GAP_IN)",
 		         p->xs_per_col, p->xs_c, p->fc_close, p->gpack_rows);
+	if(p->stream)
+		tbl_note(stdout, fmt, 2, "conv chay goi nhau: tong cac pha la thoi gian cua mot o chay rieng, khong cong don thanh chu ky cua layer");
 	tbl_note(stdout, fmt, 2, "lau = launch, hs = handshake (commit + phat o ke)");
 }
 
 int main(int argc, char** argv){
-	TimingProfile prof = PROFILE_RTL_V1;
+	TimingProfile prof = RTLS[rtl].prof;
 	bool modified = false, detail = false, sweep = false, show_keys = false;
 	double clk_mhz = 50.0;
 	const char* csv_path = NULL;
@@ -254,9 +295,16 @@ int main(int argc, char** argv){
 		const char* a = argv[i];
 		bool has_val = (i + 1 < argc);
 		if(!strcmp(a, "--array") && has_val)      n_arr = parse_arrays(argv[++i], arrays, n_arr, 64);
+		else if(!strcmp(a, "--rtl") && has_val)   {
+			const char* v = argv[++i];
+			for(rtl = 0; rtl < N_RTLS && strcmp(v, RTLS[rtl].key); rtl++);
+			if(rtl == N_RTLS){ fprintf(stderr, "--rtl: v2 | v1 | v0\n"); return 2; }
+			if(modified){ fprintf(stderr, "--rtl phai dung truoc --set, --bpc, --stream\n"); return 2; }
+			prof = RTLS[rtl].prof;
+		}
 		else if(!strcmp(a, "--clk") && has_val)   clk_mhz = atof(argv[++i]);
 		else if(!strcmp(a, "--bpc") && has_val)   { prof.load_bpc = (uint32_t)atoi(argv[++i]); modified = true; }
-		else if(!strcmp(a, "--overlap"))          { prof.overlap = true; modified = true; }
+		else if(!strcmp(a, "--stream"))           { prof.stream = true; modified = true; }
 		else if(!strcmp(a, "--set") && has_val)   {
 			if(!set_key(&prof, argv[++i])){ fprintf(stderr, "Khong biet he so '%s' (xem --keys)\n", argv[i]); return 2; }
 			modified = true;
@@ -272,7 +320,6 @@ int main(int argc, char** argv){
 	}
 	if(show_keys){ print_keys(&prof, fmt); return 0; }
 	if(n_arr == 0){ arrays[0].r = 7; arrays[0].c = 7; n_arr = 1; }
-	if(prof.load_bpc == 0){ fprintf(stderr, "load_bpc phai > 0\n"); return 2; }
 	if(clk_mhz <= 0.0 || clk_mhz > 4000.0){ fprintf(stderr, "clk phai trong (0, 4000] MHz\n"); return 2; }
 
 	// eval_layer nhận CostTable; run_timing chỉ cần phần thời gian, các hệ số diện tích/năng lượng để 0.
@@ -292,10 +339,13 @@ int main(int argc, char** argv){
 	// ---- thông tin chung
 	if(fmt == TBL_TEXT) printf("Model thoi gian CNN1D\n");
 	if(fmt == TBL_MD)   printf("## Model thoi gian CNN1D\n\n");
-	tbl_kv(stdout, fmt, 2, 8, "Profile", "%s", modified ? "DA DOI (khong so voi so do RTL)" : "PROFILE_RTL_V1 (RTL main @ 7457648)");
-	tbl_kv(stdout, fmt, 2, 8, "Load", "%u byte/chu ky, %s", prof.load_bpc, prof.overlap ? "nap chong tinh" : "nap xong moi tinh");
-	tbl_kv(stdout, fmt, 2, 8, "Clock", "%.1f MHz", clk_mhz);
-	tbl_kv(stdout, fmt, 2, 8, "Workload", "ECG, %d layer", MODEL_NUM_LAYERS);
+	tbl_kv(stdout, fmt, 2, 8, "Profile", "%s", modified ? "DA DOI (khong so voi so do RTL)" : RTLS[rtl].note);
+	if(modified){
+		char bpc[16] = "4, 8, 16";   // 0: tùy mảng
+		if(prof.load_bpc) snprintf(bpc, sizeof bpc, "%u", prof.load_bpc);
+		tbl_kv(stdout, fmt, 2, 8, "Load", "%s byte/chu ky, %s", bpc, prof.stream ? "conv chay goi nhau" : "nap xong moi tinh");
+	}
+	tbl_kv(stdout, fmt, 2, 8, "Workload", "ECG, %d layer @ %.1f MHz", MODEL_NUM_LAYERS, clk_mhz);
 
 	Tbl sw = tbl_make(SWEEP_COLS, N_SWEEP_COLS, fmt, stdout);
 	Tbl lt = tbl_make(LAYER_COLS, N_LAYER_COLS, fmt, stdout);
@@ -316,11 +366,12 @@ int main(int argc, char** argv){
 		const Ref* ref = modified ? NULL : find_ref(hw.pe_rows, hw.pe_cols);
 
 		LayerResult res[MODEL_NUM_LAYERS];
-		uint64_t tot_cyc = 0, tot_mac = 0, tot_load = 0;
+		uint64_t tot_cyc = 0, tot_mac = 0, tot_load = 0, tot_tiles = 0;
 		bool rc_bad = false;   // có layer check_layer_fit báo không vừa: RTL không chạy được
 		for(int i = 0; i < MODEL_NUM_LAYERS; i++){
 			res[i] = eval_one(&MODEL_LAYERS[i], &hw, &cost);
 			tot_cyc += res[i].m.cycles; tot_mac += res[i].m.macs; tot_load += res[i].m.load_cycles;
+			tot_tiles += res[i].m.tiles;
 			if(!res[i].m.fits_hw) rc_bad = true;
 		}
 		if(a == 0) first_total = tot_cyc;
@@ -350,19 +401,23 @@ int main(int argc, char** argv){
 				fill_layer_row(&row, &hw, i, &res[i], ref, fmt != TBL_CSV);
 				tbl_row(&lt, &row);
 			}
-			if(fmt != TBL_CSV) tbl_end(&lt);
-
-			char b0[32], b1[32];
-			tbl_kv(stdout, fmt, 2, 11, "Tong chu ky", "%s", tbl_fmt_u64(b0, sizeof b0, tot_cyc));
-			tbl_kv(stdout, fmt, 2, 11, "Thoi gian", "%.3f ms @ %.1f MHz", tot_ms, clk_mhz);
-			tbl_kv(stdout, fmt, 2, 11, "MAC", "%s", tbl_fmt_u64(b1, sizeof b1, tot_mac));
-			tbl_kv(stdout, fmt, 2, 11, "Util PE", "%.2f %%", tot_util);
-			tbl_kv(stdout, fmt, 2, 11, "Pha load", "%.1f %% so chu ky", pct(tot_load, tot_cyc));
-			if(has_tot)
-				tbl_kv(stdout, fmt, 2, 11, "Board do", "%s  (lech %+.3f %%)", tbl_fmt_u64(b0, sizeof b0, ref->tot),
-				       dev_pct(tot_cyc, ref->tot));
+			if(fmt != TBL_CSV){   // dòng tổng
+				tbl_rule(&lt, '-');
+				tbl_row_clear(&row);
+				row_s(&row, 1, "tong");
+				row_u(&row, 3, tot_tiles);
+				row_u(&row, 5, tot_mac);
+				row_u(&row, 6, tot_cyc);
+				row_f(&row, 7, "%.3f", tot_ms);
+				row_f(&row, 8, "%.1f", tot_util);
+				row_f(&row, 9, "%.1f", pct(tot_load, tot_cyc));
+				if(has_tot){ row_u(&row, 10, ref->tot); row_f(&row, 11, "%+.2f", dev_pct(tot_cyc, ref->tot)); }
+				else       { row_dash(&row, 10);        row_dash(&row, 11); }
+				tbl_row(&lt, &row);
+				tbl_end(&lt);
+			}
 			if(rc_bad) tbl_note(stdout, fmt, 2, "! layer khong vua phan cung (check_layer_fit): RTL khong chay duoc, so chu ky chi de tham khao");
-			if(detail && fmt != TBL_CSV) print_phase_table(res, hw.pe_rows, &prof, fmt);
+			if(detail && fmt != TBL_CSV) print_phase_table(res, &hw, &prof, fmt);
 		}
 
 		if(csv){

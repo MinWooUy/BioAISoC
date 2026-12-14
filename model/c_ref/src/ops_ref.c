@@ -10,6 +10,7 @@
   - out_gap: Đầu ra uint16_t (Khi L -> gap == 1)
   - out_i32: Đầu ra Logits int32_t (Khi có cờ F_OUT_INT32)
   - out_pred: Kết quả argmax (Khi có cờ F_ARGMAX)
+  - out_acc: Giá trị int32 ngay trước khi dịch bit, [vị trí][kênh], để gỡ lỗi. NULL nếu không cần
 */
 
 void run_layer_ref(
@@ -20,7 +21,8 @@ void run_layer_ref(
   int8_t* out_fmap, 
   uint16_t* out_gap, 
   int32_t* out_i32, 
-  uint8_t* out_pred
+  uint8_t* out_pred,
+  int32_t* out_acc
 ){
   // Trường hợp FC1 (F_ROW_COMBINE | F_GAP_IN)
   if((L->flags & F_ROW_COMBINE) && (L->flags & F_GAP_IN)){
@@ -37,6 +39,7 @@ void run_layer_ref(
       
         int64_t pre = hw_rshift_round(acc_g, L->preshift[o]);
         int64_t sum = pre + acc_r + (int64_t)L->bias[o];
+        if(out_acc) out_acc[o] = (int32_t)sum;
         out_fmap[o] = hw_relu_clamp_i8(hw_rshift_round(sum, L->shift[o]));
     }
     return;
@@ -54,6 +57,7 @@ void run_layer_ref(
         acc += (int64_t)w_row[i] * (int64_t)in_fmap[i];
       
       out_i32[o] = (int32_t)acc;
+      if(out_acc) out_acc[o] = (int32_t)acc;
       if(out_i32[o] > best_val){
         best_val = out_i32[o];
         best_idx = o;
@@ -87,6 +91,7 @@ void run_layer_ref(
           acc += (int64_t)w_row[j * L->cin + i] * (int64_t)x_row[i];
       }
 
+      if(out_acc) out_acc[t * L->cout + o] = (int32_t)acc;
       int8_t y = hw_relu_clamp_i8(hw_rshift_round(acc, L->shift[o]));
 
       if(L->gap){

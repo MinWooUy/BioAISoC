@@ -2,7 +2,7 @@
 
   python model/scripts/gen_c_model.py                                        # ECG, ml/export/ecg_seminar
   python model/scripts/gen_c_model.py --export ml/export/ecg_v1              # ECG tự train
-  python model/scripts/gen_c_model.py --model ppg                            # PPG, ml/export/ppg_v0
+  python model/scripts/gen_c_model.py --model ppg                            # PPG, ml/export/ppg_v1 (có dilation)
   python model/scripts/gen_c_model.py --model ppg --rtl-vectors THU_MUC      # chỉ ghi vector cho tb_model_layers.v
 
 Kích thước từng layer đọc từ các #define trong weights.h, nên mô hình khác kích thước không phải sửa file này.
@@ -21,7 +21,7 @@ SHIFT_MAX = 31
 # Phần khác nhau giữa hai mô hình: export mặc định, đơn vị mẫu trong tên file golden, tên mảng vào/ra
 MODELS = {
     "ecg": dict(export="ecg_seminar", unit="beat", x="z_q", aux="rr_q", out="logits", pred="pred"),
-    "ppg": dict(export="ppg_v0", unit="win", x="x_q", aux=None, out="out_i32", pred=None),
+    "ppg": dict(export="ppg_v1", unit="win", x="x_q", aux=None, out="out_i32", pred=None),
 }
 
 
@@ -266,7 +266,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Sinh model/<mô hình>/generated/ từ <export>/weights.h")
     ap.add_argument("--model", choices=tuple(MODELS), default="ecg", help="mô hình (mặc định ecg)")
     ap.add_argument("--export", type=Path, default=None,
-                    help="thư mục chứa weights.h và golden/ (mặc định ml/export/ecg_seminar hoặc ml/export/ppg_v0)")
+                    help="thư mục chứa weights.h và golden/ (mặc định ml/export/ecg_seminar hoặc ml/export/ppg_v1)")
     ap.add_argument("--rtl-vectors", type=Path, default=None, metavar="THU_MUC",
                     help="ghi vector hex cho tb_model_layers.v vào THU_MUC, không sinh code C")
     ap.add_argument("--segment", default=None, help="đoạn golden cho --rtl-vectors (mặc định đoạn đầu)")

@@ -6,48 +6,71 @@
 #include <stdbool.h>
 #include "tile_planner.h"
 
+// Hệ số thời gian của một phiên bản RTL. Ý nghĩa từng pha: docs/model/perf_model.md mục 3
 typedef struct{
-	uint32_t load_lat;	// 6   độ trễ loader và FIFO
-    uint32_t load_bpc;	// 1   số byte loader đọc mỗi chu kỳ (W); SRAM 32 bit thì = 4
-    uint32_t launch;	// 1   S_CORE_START
-    uint32_t preload_c;	// 5   preload = cu + preload_c
-    uint32_t compute_c;	// 3   compute = K + ru + cu + compute_c
-    uint32_t drain_c;	// 1   drain = cu + drain_c
-    uint32_t post_c;	// 1   post = R + post_c
-    uint32_t write_c;	// 1   write = n_out + write_c
-    uint32_t handshake;	// 2   commit + phát ô kế
-    uint32_t layer_close;// 5   đóng layer (conv)
-    uint32_t xs_per_col; // 4 xs = xs_per_col * cu + xs_c (FSM xs của FC)
-    uint32_t xs_c; // 1
-    uint32_t fc_close; // 6 Phần ngoài các tile của layer FC
-    uint32_t gpack_rows; // 3 L_GPACK = gpack_rows * k_len (Chỉ khi có F_GAP_IN)
-    bool overlap;	// false: nạp xong mới tính (RTL hiện tại)
+	uint32_t load_bpc;    // số byte loader đọc mỗi chu kỳ; 0: lấy theo cạnh lớn của mảng (read_bytes)
+	bool aligned;         // true: mỗi lần đọc lấy một hàng SRAM thẳng hàng; false: đọc từ địa chỉ bất kỳ
+	bool stream;          // true: các ô conv chạy gối nhau, nạp ô sau trong khi tính ô trước; FC vẫn chạy từng ô
+
+	// Một ô, từ lúc phát tới lúc ghi xong
+	uint32_t load_lat;    // độ trễ loader và FIFO
+	uint32_t launch;      // S_CORE_START (không có khi stream)
+	uint32_t preload_c;   // preload = cu + preload_c (không có khi stream)
+	uint32_t compute_c;   // compute = K + ru + cu + compute_c
+	uint32_t drain_c;     // drain = cu + drain_c
+	uint32_t post_c;      // post = R + post_c
+	uint32_t write_c;     // write = n_out + write_c
+	uint32_t handshake;   // commit + phát ô kế (không có khi stream)
+	uint32_t layer_close; // mở và đóng layer conv
+
+	// Khoảng cách giữa hai ô liên tiếp khi stream
+	uint32_t feed_c;      // feeder rảnh sau K + feed_c chu kỳ
+	uint32_t back_c;      // phần dư của khâu xả, hậu xử lý, ghi
+
+	// Riêng FC
+	uint32_t xs_per_col;  // xs = xs_per_col * cu + xs_c
+	uint32_t xs_c;
+	uint32_t fc_close;    // ngoài các ô của layer FC
+	uint32_t gpack_rows;  // L_GPACK = gpack_rows * k_len + 1, chỉ khi có F_GAP_IN
+	uint32_t argmax_c;    // L_PRED, chỉ khi có F_ARGMAX
 }TimingProfile;
 
-static const TimingProfile PROFILE_RTL_V1 = {
-	6, 
-    1, 
-    1, 
-    5, 
-    3, 
-    1, 
-    1, 
-    1, 
-    2, 
-    5, 
-    4,
-    1,
-    6,
-    3, 
-    false
-};
+//                                        bpc  align stream | lat lau pre com dra pos wri han clo | feed back | xs xs_c close gpack argmax
+// RTL v0: nạp xong một ô mới tính, đọc 1 byte mỗi chu kỳ. Khớp board 3x3, 6x8, 7x7
+static const TimingProfile PROFILE_RTL_V0 = {1, false, false,  6,  1,  5,  3,  1,  1,  1,  2,  5,      0,   0,    4,  1,   5,    3,   1};
+// RTL v1: đọc 4, 8 hoặc 16 byte mỗi chu kỳ, conv chạy gối nhau, có dilation. Khớp mô phỏng RTL
+static const TimingProfile PROFILE_RTL_V1 = {0, false, true,   6,  1,  5,  3,  1,  1,  1,  2,  7,      1,   4,    4,  1,   5,    3,   1};
+// RTL v2: như v1, nhưng SRAM gói 4 byte vào một từ và đọc theo hàng thẳng. Khớp mô phỏng RTL
+static const TimingProfile PROFILE_RTL_V2 = {0, true,  true,   6,  1,  5,  3,  1,  1,  1,  2,  7,      1,   4,    4,  1,   5,    3,   1};
 
 typedef struct{
 	uint32_t load, launch, preload, compute, drain, post, xs, write, handshake;
 	uint32_t total;
 }TilePhase;
 
-TilePhase tile_phase(const TileShape* s, uint32_t R, const TimingProfile* p);
-uint64_t layer_cycles(const LayerConfig* l, const LayerPlan* lp, uint32_t R, const TimingProfile* p);
+// Ba mức mà một ô conv phải chờ trước khi vào mảng, tính từ lúc ô trước vào mảng; mức lớn nhất quyết định (stream)
+typedef struct{
+	uint32_t load;        // nạp xong dữ liệu của ô này
+	uint32_t feed;        // feeder phát xong ô trước
+	uint32_t back;        // xả, hậu xử lý, ghi của ô trước kịp xong
+	uint32_t gap;         // khoảng cách thật = max(load, feed, back)
+}TileGap;
+
+typedef struct{
+	uint64_t cycles;      // tổng chu kỳ của layer
+	uint64_t load_cycles; // chu kỳ mảng PE đứng chờ nạp dữ liệu
+	uint64_t back_cycles; // chu kỳ mảng PE đứng chờ khâu sau (chỉ khi stream)
+}LayerTiming;
+
+// Số byte mỗi lần đọc SRAM ifmap / weight
+uint32_t read_bytes(const HwParams* hw, const TimingProfile* p);
+// Số lần đọc để nạp ifmap (mọi hàng PE) hoặc weight (mọi cột PE) của một ô, mỗi lần đọc rộng unit byte.
+// aligned: cửa sổ lệch hàng thì đọc thêm một hàng, nên số lần đọc tùy vị trí s->row, s->col của ô
+uint32_t ifmap_reads(const TileShape* s, uint32_t unit, bool aligned);
+uint32_t weight_reads(const TileShape* s, uint32_t unit, bool aligned);
+
+TilePhase tile_phase(const TileShape* s, const HwParams* hw, const TimingProfile* p);
+TileGap tile_gap(const TileShape* s, const TileShape* prev, const HwParams* hw, const TimingProfile* p);
+LayerTiming layer_timing(const LayerConfig* l, const LayerPlan* lp, const HwParams* hw, const TimingProfile* p);
 
 #endif /* TIMING_MODEL_H*/

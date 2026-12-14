@@ -40,7 +40,7 @@ static uint16_t n_out_of(TileKind kind, uint16_t ru, uint16_t cu){
 	return 0;
 }
 
-static void add(LayerPlan* lp, uint16_t ru, uint16_t cu, uint16_t k, TileKind kind, uint32_t cnt){
+static void add(LayerPlan* lp, uint16_t ru, uint16_t cu, const LayerConfig* l, TileKind kind, uint32_t cnt){
 	if(cnt == 0){
 		return;
 	}
@@ -49,7 +49,11 @@ static void add(LayerPlan* lp, uint16_t ru, uint16_t cu, uint16_t k, TileKind ki
 	TileShape* s = &lp->shapes[lp->n_shapes++];
 	s->ru = ru;
 	s->cu = cu;
-	s->k = k;
+	s->k = l->k_len;
+	s->seg = (l->dilation > 1) ? l->cin : l->k_len;
+	s->seg_step = (uint32_t)l->dilation * l->cin;
+	bool fc = (kind == TK_FC_COMBINE || kind == TK_FC_INT32);
+	s->win_step = fc ? l->k_len : l->cin;      // FC: mỗi hàng PE đọc một vùng k byte riêng
 	s->kind = kind;
 	s->n_out = n_out_of(kind, ru, cu);
 	s->count = cnt;
@@ -67,10 +71,30 @@ LayerPlan plan_layer(const LayerConfig* l, const HwParams* hw){
 	uint32_t fc = l->cout / hw->pe_cols;
 	uint32_t lc = l->cout % hw->pe_cols;
 
-	add(&layer, rpt, hw->pe_cols, l->k_len, kind, fr*fc);
-	add(&layer, rpt, lc, l->k_len, kind, lc ? fr : 0);
-	add(&layer, lr, hw->pe_cols, l->k_len, kind, lr ? fc : 0);
-	add(&layer, lr, lc, l->k_len, kind, (lr && lc) ? 1 : 0);
+	layer.cols_per_row = fc + (lc ? 1 : 0);
+	layer.cols_per_tile = hw->pe_cols;
+
+	add(&layer, rpt, hw->pe_cols, l, kind, fr*fc);
+	add(&layer, rpt, lc, l, kind, lc ? fr : 0);
+	add(&layer, lr, hw->pe_cols, l, kind, lr ? fc : 0);
+	add(&layer, lr, lc, l, kind, (lr && lc) ? 1 : 0);
 
 	return layer;
+}
+
+TileShape tile_at(const LayerPlan* lp, uint32_t i){
+	// Dải hàng cuối có thể thiếu hàng, ô cuối mỗi dải có thể thiếu cột
+	bool last_row = i / lp->cols_per_row == (lp->n_tiles - 1) / lp->cols_per_row;
+	bool last_col = i % lp->cols_per_row == lp->cols_per_row - 1;
+	const TileShape* first = &lp->shapes[0];
+	const TileShape* last = &lp->shapes[lp->n_shapes - 1];
+	uint16_t ru = last_row ? last->ru : first->ru;
+	uint16_t cu = last_col ? last->cu : first->cu;
+	TileShape s = {};
+	for(uint32_t j = 0; j < lp->n_shapes; j++){
+		if(lp->shapes[j].ru == ru && lp->shapes[j].cu == cu) s = lp->shapes[j];
+	}
+	s.row = i / lp->cols_per_row * lp->row_per_tile;
+	s.col = i % lp->cols_per_row * lp->cols_per_tile;
+	return s;
 }
