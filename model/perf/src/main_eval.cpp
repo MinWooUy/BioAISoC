@@ -155,6 +155,7 @@ static const RtlVersion* rtl = &RTL_VERSIONS[0];   // đổi bằng --rtl
 static const AsicCost ASIC_COST = {
 	4096, 4,        // macro_bytes, macro_lanes
 	117647.0,       // macro_area_um2
+	1024, 190712.6, // fifo_macro_bytes, fifo_macro_area_um2 : từ .lib của macro hai cổng
 	125.0,          // macro_fmax_mhz : min_period 8 ns
 	155.13, 139.90, // e_rd_pj, e_wr_pj : cộng hai cạnh xung nhịp
 	0.3474,         // e_idle_pj : 0.1737 pJ mỗi cạnh khi EN = 0
@@ -567,7 +568,8 @@ static void dash_asic(Tbl* t, const Cand* w, const Limits* lim){
 	const AsicPPA* y = &w->y;
 	char l[16], how[48];
 
-	dash_row(t, "SRAM macros", "%.0f", y->n_macro, "4 KB", "", "[Y]", "ifmap, weight, bias banks + feeder FIFOs");
+	snprintf(how, sizeof how, "%u x 4 KB 1-port + %u x 1 KB 2-port (FIFO)", y->n_macro - y->n_fifo_macro, y->n_fifo_macro);
+	dash_row(t, "SRAM macros", "%.0f", y->n_macro, "", "", "[Y]", how);
 	snprintf(how, sizeof how, "SRAM %.3f + logic %.3f, before layout", y->area_macro_mm2, y->area_logic_mm2);
 	dash_row(t, "Area", "%.3f", y->area_mm2, "mm2", limit_text(l, sizeof l, "<= %g", lim->area_max_mm2), "[Y]", how);
 	dash_row(t, "Area efficiency", "%.4f", area_eff(w, TECH_SKY130), "GOPS/mm2", "", "[Y]", "real perf / area");

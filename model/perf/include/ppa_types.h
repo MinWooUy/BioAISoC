@@ -75,6 +75,8 @@ typedef struct{
 	uint32_t macro_bytes;     // dung lượng 1 macro
 	uint32_t macro_lanes;     // RTL v0: số lane FIFO feeder dùng chung 1 macro (mỗi lane 1 byte của từ 32 bit)
 	double macro_area_um2;
+	uint32_t fifo_macro_bytes;   // RTL v1, v2: FIFO vừa đọc vừa ghi trong một chu kỳ nên cần macro hai cổng (sky130_sram_1kbyte_1rw1r_32x256_8)
+	double fifo_macro_area_um2;
 	double macro_fmax_mhz;    // trần tần số do macro (min_period trong .lib)
 	double e_rd_pj;           // một lần đọc (cả hai cạnh xung nhịp)
 	double e_wr_pj;           // một lần ghi
@@ -148,7 +150,8 @@ typedef struct{
 
 // Kết quả ASIC của toàn mạng (eval_asic). Năng lượng tính cho 1 lần suy luận, đơn vị uJ.
 typedef struct{
-	uint32_t n_macro;
+	uint32_t n_macro;     // mọi macro, gồm cả macro hai cổng của FIFO
+	uint32_t n_fifo_macro; // số macro hai cổng
 	uint64_t sram_rd;     // số lần đọc ifmap, weight, bias
 	uint64_t sram_wr;     // số lần ghi ifmap
 	uint64_t fifo_rd;     // số lần đọc macro FIFO feeder

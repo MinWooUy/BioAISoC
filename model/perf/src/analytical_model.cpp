@@ -275,13 +275,15 @@ AsicPPA eval_asic(const LayerConfig* layers, int n_layers, const HwParams* hw, c
 	uint32_t bytes = read_bytes(hw, p);
 	uint32_t word_macros = ceil_div(bytes, 4);     // RTL v1, v2: số macro 32 bit ghép thành một từ FIFO
 
-	// Số macro của FIFO. v0: gom macro_lanes lane 8 bit vào 1 macro. v1: mỗi lane rộng bytes byte nên có macro riêng
+	// Số macro của FIFO. v0: gom macro_lanes lane 8 bit vào 1 macro một cổng, vì nạp xong mới tính.
+	// v1, v2: mỗi lane rộng bytes byte nên có macro riêng, loại hai cổng vì vừa nạp ô sau vừa tính ô trước.
 	uint32_t fifo_macros;
 	if(bytes == 1){
 		uint32_t groups = ceil_div(hw->pe_rows, a->macro_lanes) + ceil_div(hw->pe_cols, a->macro_lanes);
 		fifo_macros = groups * ceil_div(hw->feeder_depth * a->macro_lanes, a->macro_bytes);
 	}else{
-		fifo_macros = lanes * word_macros * ceil_div(hw->feeder_depth, a->macro_bytes);   // feeder_depth / 4 từ 32 bit
+		fifo_macros = lanes * word_macros * ceil_div(ceil_div(hw->feeder_depth, word_macros), a->fifo_macro_bytes);
+		y.n_fifo_macro = fifo_macros;
 	}
 	// Mỗi bank ifmap, weight chia thành n_part mảnh đọc song song. v0, v1: mảnh 8 bit có địa chỉ riêng. v2: mảnh 32 bit
 	uint32_t n_part = p->aligned ? word_macros : bytes;
@@ -313,7 +315,7 @@ AsicPPA eval_asic(const LayerConfig* layers, int n_layers, const HwParams* hw, c
 	uint64_t busy = y.sram_rd + y.sram_wr + y.fifo_rd + y.fifo_wr;
 	uint64_t idle = x->total_cycles * y.n_macro - busy;   // số (macro x chu kỳ) không truy cập
 
-	y.area_macro_mm2 = y.n_macro * a->macro_area_um2 * UM2_TO_MM2;
+	y.area_macro_mm2 = ((y.n_macro - y.n_fifo_macro) * a->macro_area_um2 + y.n_fifo_macro * a->fifo_macro_area_um2) * UM2_TO_MM2;
 	y.area_logic_mm2 = (a->a0_um2 + a->a1_um2 * pes + a->a2_um2 * lanes) * UM2_TO_MM2;
 	y.area_mm2 = y.area_macro_mm2 + y.area_logic_mm2;
 
