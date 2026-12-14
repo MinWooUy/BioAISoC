@@ -62,15 +62,25 @@ python -m ml.ppg.export                      # ml/export/ppg_v0, từ lượt đ
 ```
 
 Với mô hình PPG mới, nên thêm `--select last`: mỗi lượt LOSO chỉ có một người làm validation, nên chọn epoch theo
-sai số validation rất nhiễu. `--dilations 1 2 4 8` huấn luyện và lượng tử hóa được, nhưng `export.py` còn từ chối
-vì RTL v0 chưa có dilation.
+sai số validation rất nhiễu.
+
+Mô hình có dilation (`ppg_v1`, MAE thấp hơn `ppg_v0`):
+
+```powershell
+python -m ml.ppg.train --select last --dilations 1 2 4 8 --out-dir <FP32>
+python -m ml.ppg.quantize --ckpt-dir <FP32> --out-dir <INT8>
+python -m ml.ppg.export --params <INT8>/ppg_v0_ptq_S07.npz --name ppg_v1 --tag ppg_v1_dil1248
+```
+
+`ppg_v1` đã khớp từng bit trên Python, C và RTL mô phỏng. Nó **cần bitstream có dilation** (bit 6 của `INFO.features`);
+với bitstream cũ, host dừng và báo rõ.
 
 `quantize.py` luôn so mô phỏng số nguyên với PyTorch trên toàn bộ tập kiểm thử và in số phần tử lệch (phải bằng 0).
 Sau khi xuất, kiểm tiếp trên C, host và RTL:
 
 ```powershell
-python model/scripts/gen_c_model.py --model ppg --export ml/export/ppg_v0
-python host/ecg_layer_host.py --model ppg --export ml/export/ppg_v0 --all --sim
+python model/scripts/gen_c_model.py --model ppg --export ml/export/ppg_v1
+python host/ecg_layer_host.py --model ppg --export ml/export/ppg_v1 --all --sim
 ```
 
 ## export/
@@ -78,4 +88,4 @@ python host/ecg_layer_host.py --model ppg --export ml/export/ppg_v0 --all --sim
 `weights.h` (trọng số) và `golden/*.bin` + `manifest.json` (vector từng layer). Không commit, sinh lại được bằng `export.py`.
 
 - `ecg_seminar/`: W1 của nhóm môn học, đã khớp trên board; lấy bằng `scripts/fetch_seminar_export.sh`.
-- `ecg_v1/`, `ppg_v0/`: mô hình tự huấn luyện trong thư mục này.
+- `ecg_v1/`, `ppg_v0/`, `ppg_v1/` (có dilation): mô hình tự huấn luyện trong thư mục này.
