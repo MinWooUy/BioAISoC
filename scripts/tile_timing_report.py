@@ -16,12 +16,18 @@ o nay den o ke tiep (tau):
     commit    t_wdone  -> t_commit   cho tile_commit (tile_top ve IDLE)
     next      t_commit -> t_start'   layer controller phat o ke tiep
 delta = tau - K * max(ru, cu) - (K + ru + cu); delta0 = delta - n_wr.
+Cac pha tren dung cho FC (tb_fc_layers.log), noi moi luc chi co mot o.
+
+Conv chay lien tiep: nhieu o cung nam trong duong ong nen moi dong TILE chi co 8 moc, va thoi gian cua mot o la
+khoang cach giua hai lan phat o (tau). Cot "cho" cho biet khau nao quyet dinh tau: nap (accept -> san sang),
+tinh (K + 1) hay sau (xa, hau xu ly, ghi cua o truoc).
 """
 import re
 import sys
 from collections import defaultdict
 
 PHASES = ["load", "launch", "preload", "compute", "drain", "post", "wgap", "write", "commit", "next"]
+CONV = "start accept feed drain post postv wstart wdone".split()
 NAMES = "t_start t_ldst t_loaded t_cload t_ckick t_cwait t_ccomp t_cdrain t_cdone t_post t_postv t_wstart t_wdone t_commit".split()
 
 
@@ -35,6 +41,9 @@ def parse(path):
                 cfg = (int(p[1]), int(p[2]))
             elif p[0] == "LAYER":
                 layers[int(p[1])] = (int(p[2]), int(p[3]))
+            elif p[0] == "TILE" and len(p) == 1 + 5 + len(CONV):
+                v = [int(x) for x in p[1:]]
+                tiles.append({"layer": v[0], "idx": v[1], "K": v[2], "ru": v[3], "cu": v[4], "t": dict(zip(CONV, v[5:]))})
             elif p[0] == "TILE" and len(p) == 1 + 5 + len(NAMES) + 1:
                 v = [int(x) for x in p[1:]]
                 tiles.append({"layer": v[0], "idx": v[1], "K": v[2], "ru": v[3], "cu": v[4],
@@ -63,12 +72,32 @@ def lstsq(xs, ys):
     return my - b * mx, b
 
 
+def conv_report(cfg, layers, tiles):
+    """Conv chay lien tiep: gom o theo (ru, cu), in khoang cach phat o va khau quyet dinh no."""
+    rd = next(b for b in (4, 8, 16) if max(cfg) <= b or b == 16)      # RD_BYTES cua conv1d_tile_top
+    for L in sorted({t["layer"] for t in tiles}):
+        lt = [t for t in tiles if t["layer"] == L]
+        print(f"=== layer {L}: {len(lt)} o, {layers.get(L, ('?',))[0]} chu ky")
+        print(f"{'ru x cu':>8} {'n':>4} {'tau':>7} {'nap':>5} {'tinh':>5} {'feed->drain':>12} {'drain->ghi xong':>16}  cho")
+        groups = defaultdict(list)
+        for a, b in zip(lt, lt[1:]):
+            groups[(b["ru"], b["cu"])].append((b["t"]["feed"] - a["t"]["feed"], b))
+        for (ru, cu), g in sorted(groups.items(), reverse=True):
+            tau = sum(x for x, _ in g) / len(g)
+            t, nap, tinh = g[0][1]["t"], max(ru, cu) * -(-g[0][1]["K"] // rd) + 6, g[0][1]["K"] + 1
+            cho = "nap" if tau == nap and nap > tinh else "tinh" if tau == tinh else "sau" if tau > max(nap, tinh) else "xen ke"
+            print(f"{ru:>4}x{cu:<3} {len(g):>4} {tau:>7.1f} {nap:>5} {tinh:>5} {t['drain'] - t['feed']:>12} {t['wdone'] - t['drain']:>16}  {cho}")
+        print()
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "rtl/cnn1d/sim/out/tb_tile_timing.log"
     cfg, layers, tiles = parse(path)
     if not tiles:
         sys.exit(f"khong co dong TILE trong {path}")
     print(f"mang {cfg[0]}x{cfg[1]}" if cfg else "mang ?", f"- {len(tiles)} o\n")
+    if "feed" in tiles[0]["t"]:
+        return conv_report(cfg, layers, tiles)
     for L in sorted({t["layer"] for t in tiles}):
         lt = [t for t in tiles if t["layer"] == L]
         rows = []

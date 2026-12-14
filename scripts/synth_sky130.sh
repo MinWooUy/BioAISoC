@@ -4,7 +4,8 @@
 #   SKY130_DIR=D:/Tools/sky130 bash scripts/synth_sky130.sh 6 5
 #   PERIOD_PS=10000 SKY130_DIR=... bash scripts/synth_sky130.sh 6 5     # đích 100 MHz, mặc định 20000 (50 MHz)
 # Cần:    yosys; thư viện sky130_fd_sc_hd đã giải nén trong SKY130_DIR (đường dẫn kiểu D:/..., không dùng /d/...)
-# Output: build/sky130/RxC/{yosys.log, netlist.v, bo_nho_sim.v, dien_tich.txt}
+# Output: build/sky130/RxC/ (đổi thư mục gốc bằng biến OUT_DIR, đường dẫn tương đối so với gốc repo)
+#         {yosys.log, netlist.v, bo_nho_sim.v, dien_tich.txt}
 #         netlist.v    : netlist cell sky130, bộ nhớ lớn là hộp đen
 #         bo_nho_sim.v : ruột của các hộp đen đó, chỉ dùng để mô phỏng netlist
 # Mã thoát: 0 ổn, 1 lỗi tổng hợp hoặc có latch, 2 sai tham số
@@ -22,7 +23,7 @@ cd "$(dirname "$0")/.."
 export PATH="/c/msys64/ucrt64/bin:$PATH"
 
 LIB="$SKY130_DIR/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib"
-OUT="build/sky130/${R}x${C}"
+OUT="${OUT_DIR:-build/sky130}/${R}x${C}"
 mkdir -p "$OUT"
 PERIOD_PS="${PERIOD_PS:-20000}"
 
