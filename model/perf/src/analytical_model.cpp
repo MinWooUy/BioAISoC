@@ -235,6 +235,34 @@ TotalPPA eval_model(const LayerConfig* layers, int n_layers, const HwParams* hw,
 	return tot;
 }
 
+// Năng lượng lúc rảnh trên FPGA: phần tĩnh và I/O luôn có; phần động chỉ có khi xung nhịp còn chạy
+IdleEnergy idle_fpga(const TotalPPA* x, const HwParams* hw, const CostTable* cost, double period_ms){
+	uint32_t pes = (uint32_t)hw->pe_rows * hw->pe_cols;
+	uint32_t bytes = read_bytes(hw, &cost->timing);
+	double p_static = cost->p_static_mw + cost->p_io_mw;
+	double p_clock = cost->p_idle_base_mw + pes * cost->p_idle_per_pe_mw + bytes * cost->p_idle_per_rd_byte_mw;
+
+	IdleEnergy z;
+	z.idle_ms = max(period_ms - x->latency_ms, 0.0);
+	z.e_clk_off_uj = p_static * z.idle_ms;      // mW * ms = uJ
+	z.e_clk_on_uj = z.e_clk_off_uj + p_clock * ((double)hw->clk_hz / cost->f_ref_hz) * z.idle_ms;
+	return z;
+}
+
+// Năng lượng lúc rảnh trên sky130: rò luôn có; chân xung nhịp của flip-flop và macro chỉ tốn khi xung nhịp còn chạy.
+// Chưa có cây xung nhịp nên e_clk_on_uj là cận dưới
+IdleEnergy idle_asic(const TotalPPA* x, const AsicPPA* y, const HwParams* hw, const AsicCost* a, double n_ff, double period_ms){
+	double leak_nw = y->n_macro * a->macro_leak_nw + a->logic_leak_nw;
+	double cycle_pj = n_ff * a->e_ff_idle_pj + y->n_macro * a->e_idle_pj;
+
+	IdleEnergy z;
+	z.idle_ms = max(period_ms - x->latency_ms, 0.0);
+	double idle_cycles = z.idle_ms * 1e-3 * (double)hw->clk_hz;
+	z.e_clk_off_uj = leak_nw * z.idle_ms * 1e-6;    // nW * ms = pJ
+	z.e_clk_on_uj = z.e_clk_off_uj + cycle_pj * idle_cycles * 1e-6;
+	return z;
+}
+
 // Diện tích và năng lượng ASIC. Ô nào dùng hệ số NOT_MEASURED thì kết quả cũng là NOT_MEASURED.
 AsicPPA eval_asic(const LayerConfig* layers, int n_layers, const HwParams* hw, const TotalPPA* x, const TimingProfile* p, const AsicCost* a, double n_ff){
 	const double PJ_TO_UJ = 1e-6;

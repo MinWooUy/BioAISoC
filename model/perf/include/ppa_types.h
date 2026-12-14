@@ -57,6 +57,11 @@ typedef struct{
 	double p_dyn_per_rd_byte_mw; // công suất động thêm cho mỗi byte đọc mỗi chu kỳ, tại f_ref (mW)
 	double f_ref_hz;          // tần số khi lấy các hệ số công suất động
 
+	// Công suất động lúc rảnh mà xung nhịp vẫn chạy, tại f_ref (mW); cùng dạng với công suất động ở trên
+	double p_idle_base_mw;
+	double p_idle_per_pe_mw;
+	double p_idle_per_rd_byte_mw;
+
 	// Chưa tham gia công thức, chỉ để in trạng thái
 	double p_host_if_mw;      // phần của p_dyn_base_mw thuộc UART + bộ lệnh, đo khi ngõ vào rảnh
 	double p_board_scale;     // công suất đo trên board / công suất Quartus (USB power meter) [M]
@@ -82,6 +87,7 @@ typedef struct{
 	double a2_um2;            // mỗi lane feeder (R + C)
 	double e_mac_pj;          // mọi mạch tổ hợp, chia đều cho số phép nhân cộng
 	double e_ff_pin_pj;       // một flip-flop mỗi chu kỳ, chưa gồm cây xung nhịp; là cận dưới của e_ck_pj
+	double e_ff_idle_pj;      // như trên nhưng lúc rảnh: xung nhịp chạy, dữ liệu đứng yên
 	double e_ck_pj;           // đầy đủ mỗi flip-flop mỗi chu kỳ: flip-flop + cây xung nhịp
 	double logic_leak_nw;     // rò của phần logic
 } AsicCost;
@@ -164,5 +170,12 @@ typedef struct{
 	double energy_uj;
 	double avg_power_mw;
 } AsicPPA;
+
+// Năng lượng từ lúc suy luận xong tới lần suy luận kế (idle_fpga, idle_asic). Đơn vị uJ.
+typedef struct{
+	double idle_ms;
+	double e_clk_on_uj;   // xung nhịp vẫn chạy: RTL hiện tại
+	double e_clk_off_uj;  // xung nhịp dừng hẳn: chỉ còn phần tĩnh
+} IdleEnergy;
 
 #endif

@@ -300,6 +300,7 @@ $$A = a_0 + a_1\, RC + a_2\, (R + C) + N_{macro} \cdot 117\,647 \quad (\mu m^2)$
 | Một flip-flop, chưa gồm cây xung nhịp | 0.044 pJ mỗi chu kỳ |
 | Mạch tổ hợp, chia đều cho số MAC | 4.5 pJ mỗi MAC |
 | Rò của logic | 152 nW |
+| Một flip-flop lúc rảnh, xung nhịp vẫn chạy (mục 5.6) | 0.0423 pJ mỗi chu kỳ |
 | Cây xung nhịp, dây nối | `chua do`, chờ layout |
 
 Ba dòng về logic đo bằng OpenSTA trên netlist RTL v1 chạy mạng ECG. Flip-flop: 0.0442 pJ ở 3×3, 0.0444 pJ ở 4×4. Mạch tổ hợp: 5.0 và 4.0 pJ mỗi MAC, nên số 4.5 có thể lệch 12 %; phần này chỉ chiếm 3–5 % tổng.
@@ -315,6 +316,31 @@ Ba dòng về logic đo bằng OpenSTA trên netlist RTL v1 chạy mạng ECG. F
 - Giả định của v0: 4 FIFO dùng chung một macro, RTL chưa làm vậy.
 - Giả định của cả ba: macro chỉ có một cổng, trong khi FIFO của RTL có thể đọc và ghi cùng một chu kỳ. Làm thật phải có macro hai cổng hoặc mạch phân xử.
 - Tổng hợp bằng `scripts/synth_sky130.sh`, góc tt 25 °C 1.8 V, 50 MHz. Chưa có dây nối, cây xung nhịp và chân chip.
+
+### 5.6. Năng lượng lúc rảnh
+
+Chip tính xong một nhịp rồi chờ nhịp kế. Thời gian chờ là `chu kỳ suy luận - thời gian tính`; chu kỳ mặc định là 800 ms với ECG (75 nhịp/phút) và 2 000 ms với PPG (cửa sổ trượt 2 s), đổi bằng `--period`.
+
+| | Xung nhịp vẫn chạy (RTL hiện tại) | Xung nhịp dừng hẳn |
+|---|---|---|
+| FPGA, mW ở 50 MHz | `99.6 + 24.3 + 0.72 * PE + 3.61 * B` | `99.6` (tĩnh và I/O) |
+| sky130, mỗi chu kỳ | `số flip-flop * 0.0423 pJ + số macro * 0.347 pJ`, cộng rò | rò: 152 nW của logic, 41.6 nW mỗi macro |
+
+Kết quả của v2 ở 4×4, 50 MHz:
+
+| | Lúc tính | Lúc rảnh, xung nhịp chạy | Lúc rảnh, xung nhịp dừng | Công suất trung bình: chạy / dừng |
+|---|---:|---:|---:|---:|
+| ECG, sky130 | ≥ 136.5 µJ | ≥ 11 408 µJ | 0.8 µJ | ≥ 14.4 / ≥ 0.17 mW |
+| PPG, sky130 | ≥ 101.9 µJ | ≥ 28 577 µJ | 1.9 µJ | ≥ 14.3 / ≥ 0.05 mW |
+| ECG, FPGA | 547 µJ | 119 504 µJ | 79 419 µJ | 150 / 100 mW |
+
+- **Trên sky130, gần như toàn bộ năng lượng mất ở lúc rảnh**, và dừng xung nhịp thì mất đi gần hết. Trên FPGA chỉ bớt được khoảng một phần ba, vì phần tĩnh của MAX 10 không tắt được.
+- Nếu xung nhịp vẫn chạy thì mảng lớn tốn nhiều hơn dù tính nhanh hơn, vì có nhiều flip-flop hơn.
+- "Xung nhịp dừng hẳn" là trường hợp tốt nhất: chưa tính mạch đánh thức và phần phải luôn bật để nhận tín hiệu.
+- sky130: OpenSTA trên netlist của 6 mảng, mọi tín hiệu đứng yên: 0.0419 tới 0.0431 pJ mỗi flip-flop. Chưa có cây xung nhịp nên là cận dưới.
+- Số flip-flop của mảng chưa tổng hợp: `3 207 + 166 * PE + 94 * (R + C)` với v2, lệch ≤ 0.6 %.
+- FPGA: mô phỏng netlist mức cổng của 6 bản build v2 lúc chip đứng yên, đưa vào Quartus. Phần động đo được 43.4, 48.5, 51.0, 75.2, 87.2, 88.5 mW ở 3×3, 4×3, 4×4, 6×5, 6×8, 7×7; công thức lệch ≤ 4.2 %. v0 và v1 chưa đo.
+- `smart` không dùng các số này, nên mảng được chọn không đổi.
 
 ## 6. Tùy chọn dòng lệnh
 
@@ -341,6 +367,7 @@ Mạng PPG mặc định là `ppg_v1`, có dilation nên chỉ chạy được t
 | `--tech fpga\|sky130` | `fpga` | Công nghệ |
 | `--objective KEY` | `smart` | `smart` cân bằng thời gian và diện tích (mục 6.1), `minpe` ít PE nhất, `lat`, `fps`, `pwr`, `eeff`, `aeff` |
 | `--lat-max MS` | ECG 30, PPG 200 | Thời gian tối đa một lần suy luận (mục 6.2) |
+| `--period MS` | ECG 800, PPG 2 000 | Khoảng cách giữa hai lần suy luận, để tính năng lượng lúc rảnh (mục 5.6) |
 | `--fps-min N`, `--pwr-max MW` | không đặt | Ràng buộc thêm khi cần |
 | `--lut-max`, `--dsp-max`, `--bram-max` | 44 784, 288, 182 | Giới hạn của 10M50, chỉ dùng với `fpga` |
 | `--area-max MM2` | 5 | Giới hạn diện tích, chỉ dùng với `sky130` |
@@ -391,12 +418,12 @@ Kết quả với ECG, 50 MHz, giống nhau ở RTL v1 và v2:
 
 Với các ràng buộc này và `smart`, cả ECG và PPG, cả FPGA và sky130 đều chọn 4×4. Trên sky130, RTL v1 chỉ còn 8 mảng dưới 5 mm², đều có hai cạnh từ 4 trở xuống: mảng lớn hơn phải có ít nhất 45 macro SRAM, riêng SRAM đã 5.3 mm². RTL v2 có 38 mảng đạt, lớn nhất là 6×6.
 
-**Đích năng lượng chưa đạt.** Ở 4×4, RTL v2 tốn ít nhất 136 µJ mỗi nhịp, gấp 9 lần đích, chưa kể cây xung nhịp và dây nối; RTL v1 là 231 µJ. Với 155 pJ một lần đọc macro, 15 µJ chỉ đủ khoảng 97 nghìn lần truy cập. RTL v1 cần 1.25 triệu lần, RTL v2 cần 0.64 triệu: SRAM 0.22 triệu, FIFO 0.41 triệu. Bước giảm kế tiếp phải nhắm vào FIFO.
+**Đích năng lượng chưa đạt.** Ở 4×4, RTL v2 tốn ít nhất 136 µJ mỗi nhịp, gấp 9 lần đích, chưa kể cây xung nhịp và dây nối; RTL v1 là 231 µJ. Với 155 pJ một lần đọc macro, 15 µJ chỉ đủ khoảng 97 nghìn lần truy cập. RTL v1 cần 1.25 triệu lần, RTL v2 cần 0.64 triệu: SRAM 0.22 triệu, FIFO 0.41 triệu. Các số này chỉ tính lúc chạy. Nếu không dừng xung nhịp thì lúc rảnh còn tốn thêm ít nhất 11 408 µJ mỗi nhịp (mục 5.6), nên phải xử lý phần đó trước; trong phần lúc chạy thì FIFO tốn nhất.
 
 ## 7. Giới hạn
 
 - RTL v1 và v2 chưa chạy trên board.
 - Độ rộng đọc khác 4, 8, 16 byte (`--bpc`) và FC có `pad_next > 0` chưa được đối chiếu với RTL.
 - Công suất chưa đo trên board.
-- sky130 chưa có năng lượng của cây xung nhịp và dây nối, nên năng lượng, công suất chỉ là cận dưới.
+- sky130 chưa có năng lượng của cây xung nhịp và dây nối, nên năng lượng, công suất chỉ là cận dưới, kể cả lúc rảnh.
 - Các hình `perf_*.png` lấy số từ RTL v0 (`run_timing --rtl v0 --array 7x7 --detail`).

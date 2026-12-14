@@ -70,6 +70,7 @@ Lớp nào đó sai so với golden hoặc RTL: làm theo [common/README.md](../
 | 2026-12-13 | Bản C và mô hình chu kỳ chạy cả PPG; thêm `dilation` | Khớp từng bit; chu kỳ lệch 0 |
 | 2026-12-13 | Hiệu chỉnh mô hình theo RTL v1 (`--rtl v1`) | Chu kỳ lệch 0 so với mô phỏng ở 6 mảng và 481 lớp ngẫu nhiên; LE lệch ≤ 1,1 %, M9K khớp ở 6 mảng |
 | 2026-12-14 | Hiệu chỉnh mô hình theo RTL v2 (`--rtl v2`, mặc định); thêm năng lượng logic sky130 | Chu kỳ lệch 0 ở 6 mảng và 2 000 lớp ngẫu nhiên; số lần đọc SRAM khớp bộ đếm RTL; LE lệch ≤ 1,1 %, M9K khớp ở 6 mảng |
+| 2026-12-14 | Thêm năng lượng lúc rảnh giữa hai lần suy luận (`--period`) | sky130 4×4, ECG: ≥ 11,4 mJ mỗi nhịp nếu xung nhịp vẫn chạy, 0,8 µJ nếu dừng; mảng được chọn không đổi |
 
 ## Lỗi đã gặp, nên nhớ
 

@@ -72,6 +72,7 @@ typedef struct{
 	double asic_a0, asic_a1, asic_a2;
 	const char* asic_check;   // cách fit và kiểm
 	AsicFf asic_ff[6];
+	double ff_a0, ff_a1, ff_a2;   // số flip-flop của mảng chưa tổng hợp: ff_a0 + ff_a1*R*C + ff_a2*(R + C), lệch <= 0.6 %
 } RtlVersion;
 
 static const RtlVersion RTL_VERSIONS[] = {
@@ -85,6 +86,7 @@ static const RtlVersion RTL_VERSIONS[] = {
 		90.8, 8.76,
 		70.03, 2.349, 7.649,
 		50e6,
+		24.29, 0.719, 3.614,   // p_idle_* : mô phỏng mức cổng lúc chip rảnh, 6 bản build, lệch <= 4.2 %
 		NOT_MEASURED,
 		NOT_MEASURED,
 	}, {
@@ -96,7 +98,8 @@ static const RtlVersion RTL_VERSIONS[] = {
 		{3, 3, 19589.0, NOT_MEASURED, 118.50},
 	},
 	190634.5, 9671.2, 5517.4, "fitted on 3x3, 4x4, 6x5, 7x7, 8x4 (within 0.8 %); checked on 6x8 (-0.4 %)",
-	{{3, 3, 5276.0}, {4, 4, 6605.0}, {6, 5, 9232.0}, {7, 7, 12665.0}, {8, 4, 9658.0}, {6, 8, 12571.0}}},
+	{{3, 3, 5276.0}, {4, 4, 6605.0}, {6, 5, 9232.0}, {7, 7, 12665.0}, {8, 4, 9658.0}, {6, 8, 12571.0}},
+	3206.9, 166.11, 94.32},
 
 	// RTL v1: đọc rộng, conv chạy gối nhau. Chưa nạp board
 	{"v1", "3x3, 4x3, 4x4, 6x5, 6x8, 7x7", "1.1", "1.8", {
@@ -107,6 +110,7 @@ static const RtlVersion RTL_VERSIONS[] = {
 		90.8, 8.76,     // p_static_mw, p_io_mw : trung bình các bản build, lệch <= 0.5 %
 		72.74, 2.575, 6.631,  // p_dyn_base_mw, p_dyn_per_pe_mw, p_dyn_per_rd_byte_mw tại 50 MHz (vectorless)
 		50e6,           // f_ref_hz
+		NOT_MEASURED, NOT_MEASURED, NOT_MEASURED,   // p_idle_* : chỉ đo trên RTL v2
 		NOT_MEASURED,   // p_host_if_mw : chờ đo với ngõ vào rảnh
 		NOT_MEASURED,   // p_board_scale : chờ USB power meter
 	}, {
@@ -118,7 +122,8 @@ static const RtlVersion RTL_VERSIONS[] = {
 		{3, 3, 19875.0, 130.62, 121.45},
 	},
 	187454.4, 9676.5, 5863.2, "fitted on 3x3, 4x4, 6x5, 7x7, 8x4 (within 0.9 %); checked on 6x8 (-0.3 %)",
-	{{3, 3, 5277.0}, {4, 4, 6600.0}, {6, 5, 9227.0}, {7, 7, 12648.0}, {8, 4, 9649.0}, {6, 8, 12554.0}}},
+	{{3, 3, 5277.0}, {4, 4, 6600.0}, {6, 5, 9227.0}, {7, 7, 12648.0}, {8, 4, 9649.0}, {6, 8, 12554.0}},
+	3207.8, 165.57, 94.98},
 
 	// RTL v0: nạp 1 byte mỗi chu kỳ, đã chạy trên board
 	{"v0", "3x3, 6x5, 6x8, 7x7", "1.7", "3.2", {
@@ -129,6 +134,7 @@ static const RtlVersion RTL_VERSIONS[] = {
 		90.8, 8.76,
 		90.8, 2.511, 0.0,
 		50e6,
+		NOT_MEASURED, NOT_MEASURED, NOT_MEASURED,
 		NOT_MEASURED,   // Quartus suy diễn khoảng 34 mW
 		NOT_MEASURED,
 	}, {
@@ -138,7 +144,8 @@ static const RtlVersion RTL_VERSIONS[] = {
 		{6, 5, 28882.0, 125.62, 171.54},
 	},
 	170232.0, 9335.2, 5068.6, "fitted on 3x3, 6x5, 7x7; checked on 6x8 (-0.4 %) and 8x4 (+1.2 %)",
-	{{3, 3, 4818.0}, {6, 5, 8614.0}, {6, 8, 11862.0}, {7, 7, 11986.0}, {8, 4, 9057.0}}},
+	{{3, 3, 4818.0}, {6, 5, 8614.0}, {6, 8, 11862.0}, {7, 7, 11986.0}, {8, 4, 9057.0}},
+	2873.3, 163.69, 77.65},
 
 };
 
@@ -157,6 +164,7 @@ static const AsicCost ASIC_COST = {
 	NOT_MEASURED,
 	4.5,            // e_mac_pj : OpenSTA trên netlist RTL v1 chạy ECG: 5.0 ở 3x3, 4.0 ở 4x4
 	0.044,          // e_ff_pin_pj : như trên, 0.0442 ở 3x3, 0.0444 ở 4x4
+	0.0423,         // e_ff_idle_pj : OpenSTA, mọi tín hiệu đứng yên; 0.0419 (6x8, 7x7) tới 0.0431 (3x3)
 	NOT_MEASURED,   // e_ck_pj : chờ layout, vì chưa có cây xung nhịp
 	152.0,          // logic_leak_nw : 4x4; 3x3 là 120
 };
@@ -177,11 +185,12 @@ static const FpgaBuild* find_build(uint8_t r, uint8_t c){
 	return NULL;
 }
 
+// Số flip-flop: số đếm nếu mảng đã tổng hợp, không thì theo công thức
 static double asic_ff(uint8_t r, uint8_t c){
 	for(int i = 0; i < NCOL(rtl->asic_ff); i++){
 		if(rtl->asic_ff[i].r == r && rtl->asic_ff[i].c == c) return rtl->asic_ff[i].n_ff;
 	}
-	return NOT_MEASURED;
+	return rtl->ff_a0 + rtl->ff_a1 * r * c + rtl->ff_a2 * (r + c);
 }
 
 // ================================================================ cột bảng
@@ -203,7 +212,7 @@ static const TblCol LAYER_COLS[] = {
 	{"WGT rd%", 7, AL_RIGHT, "wgt_busy_pct"},
 };
 
-// Bảng quét. Cột cuối: TEXT/MD ghi mảng này tốt nhất theo mục tiêu nào, CSV ghi PASS hoặc lý do trượt
+// Bảng quét. Idle mJ: năng lượng lúc rảnh tới lần suy luận kế, xung nhịp vẫn chạy. Cột cuối: TEXT/MD ghi mảng này tốt nhất theo mục tiêu nào, CSV ghi PASS hoặc lý do trượt
 static const TblCol DEC_COLS[] = {
 	{"Array", 5, AL_LEFT, "geometry"},
 	{"PEs", 3, AL_RIGHT, "pes"},
@@ -216,6 +225,7 @@ static const TblCol DEC_COLS[] = {
 	{"M9K", 3, AL_RIGHT, "m9k"},
 	{"P (mW)", 6, AL_RIGHT, "power_mw"},
 	{"E (uJ)", 8, AL_RIGHT, "energy_uj"},
+	{"Idle mJ", 7, AL_RIGHT, "energy_idle_mj"},
 	{"Best for", 14, AL_LEFT, "check"},
 };
 
@@ -234,6 +244,7 @@ static const TblCol DEC_COLS_ASIC[] = {
 	{"E_fifo uJ", 9, AL_RIGHT, "energy_fifo_uj"},
 	{"E (uJ)", 7, AL_RIGHT, "energy_uj"},
 	{"P (mW)", 7, AL_RIGHT, "power_mw"},
+	{"Idle mJ", 7, AL_RIGHT, "energy_idle_mj"},
 	{"Best for", 14, AL_LEFT, "check"},
 };
 
@@ -256,21 +267,23 @@ static const TblCol DASH_COLS[] = {
 // Ràng buộc latency: khoảng 10 % khoảng cách giữa hai lần suy luận, phần còn lại để chip ngủ.
 //   ECG: một suy luận mỗi nhịp, nhịp nhanh nhất 220 lần/phút = 273 ms
 //   PPG: một suy luận mỗi cửa sổ, cửa sổ trượt 2 s
+// period_ms: khoảng cách điển hình giữa hai lần suy luận, dùng để tính năng lượng lúc rảnh. ECG: 75 nhịp/phút
 // Nguồn và so sánh với bài báo: docs/model/perf_model.md mục 6.
 typedef struct{
 	const char* key;
 	const char* unit;       // một lần suy luận ứng với gì
 	double lat_max_ms;
+	double period_ms;
 	double e_target_uj;     // đích năng lượng ở 130 nm; chỉ đối chiếu, không loại ứng viên
 } Workload;
 
 static const Workload WORKLOADS[] = {
-	{"ecg", "beat", 30.0, 15.0},
-	{"ppg", "window", 200.0, NOT_MEASURED},
+	{"ecg", "beat", 30.0, 800.0, 15.0},
+	{"ppg", "window", 200.0, 2000.0, NOT_MEASURED},
 };
 
 // Mạng chưa có trong bảng thì dùng yêu cầu chặt hơn trong hai mạng trên
-static const Workload WORKLOAD_OTHER = {MODEL_KEY, "inference", 30.0, NOT_MEASURED};
+static const Workload WORKLOAD_OTHER = {MODEL_KEY, "inference", 30.0, 800.0, NOT_MEASURED};
 
 static const Workload* find_workload(void){
 	for(int i = 0; i < NCOL(WORKLOADS); i++){
@@ -300,6 +313,7 @@ typedef struct{
 	uint32_t clk_hz;
 	TotalPPA x; // Kết quả eval_model; với sky130 thì công suất và năng lượng lấy từ y
 	AsicPPA y;  // Kết quả eval_asic, chỉ dùng khi tech = TECH_SKY130
+	IdleEnergy z;  // Năng lượng từ lúc suy luận xong tới lần suy luận kế
 	bool pass;
 	char why[48]; // VD: "fit,lat", rỗng nếu đạt
 }Cand;
@@ -352,6 +366,10 @@ static const char* fmt_val(char* buf, size_t n, const char* fmt, double v){
 static void row_val(TblRow* row, int i, const char* fmt, double v){
 	if(has_value(v)) row_f(row, i, fmt, v);
 	else             row_s(row, i, "not yet measured");
+}
+
+static double pct(double part, double whole){
+	return whole > 0.0 ? 100.0 * part / whole : 0.0;
 }
 
 // Nối thêm một từ vào list, cách từ trước bằng sep
@@ -569,12 +587,30 @@ static void dash_asic(Tbl* t, const Cand* w, const Limits* lim){
 	dash_row(t, "Power", is_total ? "%.1f" : ">= %.1f", p_mw, "mW", limit_text(l, sizeof l, "<= %g", lim->pwr_max_mw), "[Y]", "energy / latency, while running");
 }
 
+// Các dòng về lúc rảnh, chung cho hai công nghệ. Công suất trung bình = (lúc chạy + lúc rảnh) / chu kỳ suy luận
+static void dash_idle(Tbl* t, const Cand* w, double period_ms, Tech tech){
+	bool is_total = true;
+	double e_run = (tech == TECH_FPGA) ? w->x.energy_uj : asic_energy(&w->y, &is_total);
+	const char* src = (tech == TECH_FPGA) ? "[Q]" : "[Y]";
+	const char* fmt_mw = is_total ? "%.2f" : ">= %.2f";
+	const char* rest = (tech == TECH_FPGA) ? "clock stopped: static + I/O" : "clock stopped: leakage only";
+	double cycle_ms = w->x.latency_ms + w->z.idle_ms;   // bằng period_ms, trừ khi suy luận không kịp
+	char how[48];
+
+	snprintf(how, sizeof how, "idle %.1f %% of %g ms per %s", pct(w->z.idle_ms, period_ms), period_ms, find_workload()->unit);
+	dash_row(t, "Idle time", "%.1f", w->z.idle_ms, "ms", "", "[S]", how);
+	dash_row(t, "Idle energy", is_total ? "%.1f" : ">= %.1f", w->z.e_clk_on_uj, "uJ", "", src, "clock keeps running, as the RTL does now");
+	dash_row(t, "", "%.1f", w->z.e_clk_off_uj, "uJ", "", src, rest);
+	dash_row(t, "Average power", fmt_mw, (e_run + w->z.e_clk_on_uj) / cycle_ms, "mW", "", src, "(run + idle) / period, clock running");
+	dash_row(t, "", fmt_mw, (e_run + w->z.e_clk_off_uj) / cycle_ms, "mW", "", src, "same, clock stopped while idle");
+}
+
 static double load_share(const TotalPPA* x){
 	return x->total_cycles ? 100.0 * (double)x->load_cycles / (double)x->total_cycles : 0.0;
 }
 
 // [2] Bảng metric cho cấu hình được chọn
-static void print_dashboard(const Cand* w, const Limits* lim, Tech tech, TblFormat fmt){
+static void print_dashboard(const Cand* w, const Limits* lim, double period_ms, Tech tech, TblFormat fmt){
 	const TotalPPA* x = &w->x;
 	char l[16];
 
@@ -590,6 +626,7 @@ static void print_dashboard(const Cand* w, const Limits* lim, Tech tech, TblForm
 	dash_row(&t, "SRAM traffic", "%.1f", (double)(x->sram_rd_bytes + x->sram_wr_bytes) / 1024.0, "KB/inf", "", "[V]", "reads + writes at full port width");
 	if(tech == TECH_FPGA) dash_fpga(&t, w, lim);
 	else                  dash_asic(&t, w, lim);
+	dash_idle(&t, w, period_ms, tech);
 	tbl_end(&t);
 	printf("  [V] exact vs RTL simulation  [D] computed from [V]  [S] by definition  %s\n",
 	       tech == TECH_FPGA ? "[Q] fitted to Quartus builds" : "[Y] Yosys + sky130 library, no layout");
@@ -609,8 +646,9 @@ static void dec_row(TblRow* row, const Cand* k){
 	row_u (row, 8, k->x.est_bram_blocks);
 	row_f (row, 9, "%.1f", k->x.avg_power_mw);
 	row_f (row, 10, "%.1f", k->x.energy_uj);
-	if(k->pass) row_s (row, 11, "PASS");
-	else        row_sf(row, 11, "fail: %s", k->why);
+	row_val(row, 11, "%.1f", k->z.e_clk_on_uj / 1e3);
+	if(k->pass) row_s (row, 12, "PASS");
+	else        row_sf(row, 12, "fail: %s", k->why);
 }
 
 static void dec_row_asic(TblRow* row, const Cand* k){
@@ -628,8 +666,9 @@ static void dec_row_asic(TblRow* row, const Cand* k){
 	row_val(row, 10, "%.1f", k->y.e_fifo_uj);
 	row_val(row, 11, "%.1f", k->y.energy_uj);
 	row_val(row, 12, "%.2f", k->y.avg_power_mw);
-	if(k->pass) row_s (row, 13, "PASS");
-	else        row_sf(row, 13, "fail: %s", k->why);
+	row_val(row, 13, "%.2f", k->z.e_clk_on_uj / 1e3);
+	if(k->pass) row_s (row, 14, "PASS");
+	else        row_sf(row, 14, "fail: %s", k->why);
 }
 
 // Bảng quét và một dòng của nó, theo công nghệ
@@ -780,10 +819,6 @@ static void print_decision(const Cand* cands, int nc, const Limits* lim, Objecti
 	}
 }
 
-static double pct(double part, double whole){
-	return whole > 0.0 ? 100.0 * part / whole : 0.0;
-}
-
 // Một dòng của bảng layer; dòng "total" dùng cùng hàm với số của cả mạng
 static void layer_row(Tbl* t, const LayerMetrics* m, const HwParams* hw){
 	uint32_t ifmap = m->ifmap_in_bytes > m->ifmap_out_bytes ? m->ifmap_in_bytes : m->ifmap_out_bytes;
@@ -890,6 +925,8 @@ static void summary_fpga(const Cand* w, const CostTable* cost){
 
 	printf("    LE, M9K  : fitted on %s; LE within %s %%, M9K exact\n", rtl->built, rtl->le_err);
 	printf("    power    : Quartus vectorless, Low confidence; dynamic part within %s %% of the same builds\n", rtl->p_err);
+	if(has_value(cost->p_idle_base_mw))
+		printf("    idle     : Quartus, gate-level simulation of the idle chip; dynamic part within 4.2 %% of the same builds\n");
 	if(b != NULL)
 		printf("               this array was built: %.0f LE, P_dyn %s from RTL activity, %s vectorless\n",
 		       b->le, fmt_val(p_act, sizeof p_act, "%.2f mW", b->p_act_mw), fmt_val(p_vless, sizeof p_vless, "%.2f mW", b->p_vless_mw));
@@ -901,6 +938,7 @@ static void summary_fpga(const Cand* w, const CostTable* cost){
 static void summary_asic(const Cand* w){
 	printf("    area     : after synthesis at 50 MHz, no clock tree or layout; logic %s\n", rtl->asic_check);
 	printf("    energy   : SRAM macro .lib values; every macro access counted\n");
+	printf("    idle     : OpenSTA with every signal still, within 2 %% on 6 arrays; no clock tree, so a lower bound\n");
 	if((uint32_t)w->r * w->c > 49)
 		printf("    WARNING  : more than 49 PEs, logic area is extrapolated\n");
 }
@@ -948,6 +986,14 @@ static void print_summary(const Cand* cands, Objective obj, int win, const CostT
 
 		double load = load_share(&w->x);
 		printf("  Bottleneck : %s, the PEs wait for SRAM data %.1f %% of cycles\n", load > 50.0 ? "SRAM loading" : "compute", load);
+
+		// So với tổng của một chu kỳ suy luận: lúc rảnh chiếm bao nhiêu, dừng xung nhịp thì bớt bao nhiêu
+		bool is_total;
+		double e_run = (tech == TECH_FPGA) ? w->x.energy_uj : asic_energy(&w->y, &is_total);
+		double e_all = e_run + w->z.e_clk_on_uj;
+		if(has_value(e_all))
+			printf("  Idle       : %.1f %% of all energy per %s; stopping the clock while idle saves %.1f %%\n",
+			       pct(w->z.e_clk_on_uj, e_all), find_workload()->unit, pct(w->z.e_clk_on_uj - w->z.e_clk_off_uj, e_all));
 		printf("  Confidence\n");
 		const char* scope = measured_scope(w->r, w->c);
 		printf("    cycles   : exact vs RTL %s; %ux%u: %s\n", rtl->key, w->r, w->c,
@@ -977,6 +1023,7 @@ static void usage(void){
 		"  --rtl    v2|v1|v0      RTL version (default v2; v0 = 1 byte/cycle loading, the one on the board)\n"
 		"  --freqs  F1,F2,...     clock list in MHz (default 50, the board-verified clock; max %d)\n"
 		"  --lat-max MS           latency limit per inference (default %g for this network)\n"
+		"  --period MS            time between two inferences, for the idle energy (default %g for this network)\n"
 		"  --fps-min N            throughput floor (default none)\n"
 		"  --pwr-max MW           power limit while running (default none)\n"
 		"  --lut-max N            logic-element limit (default 44784 = 90 %% of 49,760 LE on 10M50)\n"
@@ -986,7 +1033,7 @@ static void usage(void){
 		"  --ifmap-depth N        bytes per IFMAP ping-pong bank, 1..65535 (default 4096; changes M9K)\n"
 		"  --fmax MHZ             clock ceiling for all arrays (default: none; timing is checked at build, not here)\n"
 		"  --objective KEY        smart (default: balance latency and area) | minpe | lat | pwr | eeff | aeff | fps\n",
-		MAX_FREQ, find_workload()->lat_max_ms, SOC_AREA_MM2);
+		MAX_FREQ, find_workload()->lat_max_ms, find_workload()->period_ms, SOC_AREA_MM2);
 }
 
 // Đọc số thực; false nếu chuỗi không phải số hoặc âm
@@ -1017,6 +1064,7 @@ static int parse_freqs(const char* s, uint32_t* freqs){
 int main(int argc, char** argv){
 	TblFormat fmt = TBL_TEXT;
 	Limits lim = {find_workload()->lat_max_ms, 0.0, NO_LIMIT, LE_USABLE, DEVICE_DSP, DEVICE_M9K, SOC_AREA_MM2, NOT_MEASURED};
+	double period_ms = find_workload()->period_ms;
 	Objective obj = OBJ_SMART;
 	Tech tech = TECH_FPGA;
 	uint32_t freqs[MAX_FREQ] = { F_VERIFIED_HZ };
@@ -1044,6 +1092,8 @@ int main(int argc, char** argv){
 			ok = ok && (n_freq = parse_freqs(v, freqs)) > 0;
 		else if(!strcmp(a, "--lat-max"))
 			ok = ok && parse_num(v, &lim.lat_max_ms);
+		else if(!strcmp(a, "--period"))
+			ok = ok && parse_num(v, &period_ms) && period_ms > 0.0;
 		else if(!strcmp(a, "--fps-min"))
 			ok = ok && parse_num(v, &lim.fps_min);
 		else if(!strcmp(a, "--pwr-max"))
@@ -1118,6 +1168,9 @@ int main(int argc, char** argv){
 					k.y = eval_asic(MODEL_LAYERS, MODEL_NUM_LAYERS, &hw, &k.x, &rtl->cost.timing, &asic, asic_ff(k.r, k.c));
 					k.x.avg_power_mw = k.y.avg_power_mw;   // ràng buộc và mục tiêu đọc công suất, năng lượng từ x
 					k.x.energy_uj = k.y.energy_uj;
+					k.z = idle_asic(&k.x, &k.y, &hw, &asic, asic_ff(k.r, k.c), period_ms);
+				}else{
+					k.z = idle_fpga(&k.x, &hw, &rtl->cost, period_ms);
 				}
 				check(&k, &lim, tech);
 				cands[nc++] = k;
@@ -1142,7 +1195,7 @@ int main(int argc, char** argv){
 
 	print_decision(cands, nc, &lim, obj, win, tech, fmt);      // [1]
 	if(win >= 0){
-		print_dashboard(&cands[win], &lim, tech, fmt);          // [2]
+		print_dashboard(&cands[win], &lim, period_ms, tech, fmt);   // [2]
 		print_layers(&cands[win], &hw_base, &rtl->cost, fmt);   // [3]
 	}
 	print_summary(cands, obj, win, &rtl->cost, argc, argv, tech, fmt);   // [4]
