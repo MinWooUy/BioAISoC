@@ -7,7 +7,8 @@ module conv1d_weight_feeder_top#(
 	parameter ARRAY_COLS = 3,
 	
 	parameter DEPTH = 16,
-	parameter RD_BYTES = 1, // số phần tử mỗi lần đọc SRAM
+	parameter RD_BYTES = 1, // số phần tử trong một hàng SRAM
+	parameter RD_WORDS = (RD_BYTES <= 4) ? 1 : RD_BYTES/4, // số từ đọc riêng được trong một hàng
 	parameter K_W = 16,
 	
 	parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS+1)
@@ -35,7 +36,7 @@ module conv1d_weight_feeder_top#(
 	output wire o_load_done,
 	
 	// Weight SRAM Read interface
-	output wire o_sram_rd_en,
+	output wire [RD_WORDS-1:0] o_sram_rd_en,
 	output wire [ADDR_W-1:0] o_sram_rd_addr,
 	
 	input wire signed [RD_BYTES*DATA_W-1:0] i_sram_rd_data,
@@ -126,6 +127,7 @@ module conv1d_weight_feeder_top#(
       .RD_BYTES(RD_BYTES),
       .DEPTH(DEPTH),
       .K_W(K_W),
+      .ADDR_W(ADDR_W),
 
       .ARRAY_COLS(ARRAY_COLS),
       .COL_W(COL_W)
@@ -139,6 +141,7 @@ module conv1d_weight_feeder_top#(
 		
 		// TILE CONFIG
       .i_start_tile(i_feed_start),
+      .i_base_addr(i_base_addr),
       .i_k_len(feeder_k_len),
       .i_active_cols(i_active_cols),
 

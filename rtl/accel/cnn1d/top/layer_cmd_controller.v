@@ -195,8 +195,18 @@ module layer_cmd_controller#(
   // Byte 17..20 cua CONFIG: row_len, row_skip (khong gui = 0: khong dilation)
   wire [15:0] cfg_row_len = (i_rx_length == 20) ? i_rx_payload[143:128] : 16'd0;
   wire [15:0] cfg_row_skip = (i_rx_length == 20) ? i_rx_payload[159:144] : 16'd0;
-  // Moi hang cua cua so chiem ceil(row_len/RD_BYTES) tu FIFO, ca cua so (k_len/row_len hang) phai vua mot FIFO
-  wire [15:0] cfg_row_words = (cfg_row_len + RD_BYTES - 1) / RD_BYTES;
+  // Ca cua so (k_len/row_len hang) phai vua mot FIFO. Moi hang bat dau o dia chi la boi cua uoc chung lon nhat
+  // cua step, row_len, row_skip (b), nen lech dau tu nhieu nhat RD_BYTES - b byte. Gop phan lech voi phan lam tron len
+  // vao cfg_row_pad de chi con mot phep cong: duong nay di thang vao phep nhan ben duoi
+  wire [15:0] cfg_addr_or = cfg_step | cfg_row_len | cfg_row_skip;
+  reg [15:0] cfg_row_pad;
+  integer b;
+  always @(*) begin
+    cfg_row_pad = RD_BYTES - 1;
+    for (b = RD_BYTES/2; b > 0; b = b/2)
+      if ((cfg_addr_or & b) != 0) cfg_row_pad = 2*RD_BYTES - 1 - b;
+  end
+  wire [15:0] cfg_row_words = (cfg_row_len + cfg_row_pad) / RD_BYTES;
   wire cfg_row_bad = (cfg_row_skip != 0) && (cfg_row_len == 0 || cfg_row_len > cfg_k
                    || {16'd0, cfg_k} * cfg_row_words > {16'd0, cfg_row_len} * (FEEDER_DEPTH/4));
   wire cfg_base_bad = ({16'd0, cfg_w_base} + cfg_cout * cfg_k) > WGT_MEM_DEPTH

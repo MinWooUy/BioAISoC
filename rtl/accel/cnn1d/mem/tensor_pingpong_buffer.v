@@ -15,6 +15,8 @@
 // Logic: 		write_bank = ~read_bank
 module tensor_pingpong_buffer#(
 	parameter DATA_W = 8,
+	parameter WORD = 1,   // số phần tử trong một hàng, xem tensor_sram
+	parameter RD_WORDS = (WORD <= 4) ? 1 : WORD/4,   // số từ đọc riêng được trong một hàng, mỗi từ tối đa 4 phần tử
 	parameter DEPTH = 1024,
 	parameter ADDR_W = (DEPTH <= 1) ? 1 : $clog2(DEPTH)
 )(
@@ -25,21 +27,23 @@ module tensor_pingpong_buffer#(
 	input wire i_swap,
 	
 	// write side
-	input wire i_wr_en,
+	input wire [WORD-1:0] i_wr_en,
 	input wire [ADDR_W-1:0] i_wr_addr,
-	input wire signed [DATA_W-1:0] i_wr_data,
+	input wire signed [WORD*DATA_W-1:0] i_wr_data,
 	
 	// read side
-	input wire i_rd_en,
+	input wire [RD_WORDS-1:0] i_rd_en,
 	input wire [ADDR_W-1:0] i_rd_addr,
 	
-	output wire signed[DATA_W-1:0] o_rd_data,
+	output wire signed[WORD*DATA_W-1:0] o_rd_data,
 	output wire o_rd_valid,
 
 	// Debug / STATUS
 	output wire o_read_bank,
 	output wire o_write_bank
 );
+
+	localparam PART = WORD/RD_WORDS;   // số phần tử trong một từ
 
 	// Bank ownership
 	//
@@ -64,72 +68,62 @@ module tensor_pingpong_buffer#(
 	assign o_read_bank = read_bank_q;
 	assign o_write_bank = ~read_bank_q;
 	
-	// Bank 0 control
-	wire bank0_wr_en;
-	wire bank0_rd_en;
-	
-	assign bank0_wr_en = i_wr_en && (read_bank_q == 1'b1);
-	assign bank0_rd_en = i_rd_en && (read_bank_q == 1'b0);
-	
-	// Bank 1 control
-	wire bank1_wr_en;
-	wire bank1_rd_en;
-	
-	assign bank1_wr_en = i_wr_en && (read_bank_q == 1'b0);
-	assign bank1_rd_en = i_rd_en && (read_bank_q == 1'b1);
-	
-	// Bank 0 output
-	wire signed [DATA_W-1:0] bank0_rd_data;
-	wire bank0_rd_valid;
-	
-	// Bank 1 output
-	wire signed [DATA_W-1:0] bank1_rd_data;
-	wire bank1_rd_valid;
-	
-	// SRAM bank 0
-	tensor_sram #(
-		.DATA_W(DATA_W),
-		.DEPTH(DEPTH),
-		.ADDR_W(ADDR_W)
-	) u_bank0(
-		.i_clk(i_clk), .i_reset(i_reset),
-		.i_wr_en(bank0_wr_en),
-		.i_wr_addr(i_wr_addr),
-		.i_wr_data(i_wr_data),
-		.i_rd_en(bank0_rd_en),
-		.i_rd_addr(i_rd_addr),
-		
-		.o_rd_data(bank0_rd_data),
-		.o_rd_valid(bank0_rd_valid)
-	);
-	
-	// SRAM bank 1
-	tensor_sram #(
-		.DATA_W(DATA_W),
-		.DEPTH(DEPTH),
-		.ADDR_W(ADDR_W)
-	) u_bank1(
-		.i_clk(i_clk), 
-		.i_reset(i_reset),
-		.i_wr_en(bank1_wr_en),
-		.i_wr_addr(i_wr_addr),
-		.i_wr_data(i_wr_data),
-		.i_rd_en(bank1_rd_en),
-		.i_rd_addr(i_rd_addr),
-		
-		.o_rd_data(bank1_rd_data),
-		.o_rd_valid(bank1_rd_valid)
-	);
-	
-	// READ RESPONSE MUX
-	// 
-	// Không mux theo read_bank_q hiện tại.
-	// 
-	// SRAM có read latency, nên bank ownership có thể đã swap trước khi response cũ quay về
+	// Một hàng chia thành RD_WORDS từ, mỗi từ một cặp SRAM riêng: lần đọc nào không cần một từ thì SRAM của từ đó đứng yên.
 	//
+	// READ RESPONSE MUX
+	// Không mux theo read_bank_q hiện tại.
+	// SRAM có read latency, nên bank ownership có thể đã swap trước khi response cũ quay về
 	// Dùng rd_valid của từng SRAM để biết response đến từ bank nào
+	wire [RD_WORDS-1:0] word_valid;
+	assign o_rd_valid = |word_valid;
 	
-	assign o_rd_valid = bank0_rd_valid | bank1_rd_valid;
-	assign o_rd_data = bank0_rd_valid ? bank0_rd_data : bank1_rd_valid ? bank1_rd_data : {DATA_W{1'b0}};
+	genvar w;
+	generate
+		for(w = 0; w < RD_WORDS; w = w + 1) begin: g_word
+			wire [PART-1:0] wr_en = i_wr_en[w*PART +: PART];
+			wire signed [PART*DATA_W-1:0] wr_data = i_wr_data[w*PART*DATA_W +: PART*DATA_W];
+			wire signed [PART*DATA_W-1:0] bank0_rd_data, bank1_rd_data;
+			wire bank0_rd_valid, bank1_rd_valid;
+			
+			// SRAM bank 0
+			tensor_sram #(
+				.DATA_W(DATA_W),
+				.WORD(PART),
+				.DEPTH(DEPTH),
+				.ADDR_W(ADDR_W)
+			) u_bank0(
+				.i_clk(i_clk), .i_reset(i_reset),
+				.i_wr_en((read_bank_q == 1'b1) ? wr_en : {PART{1'b0}}),
+				.i_wr_addr(i_wr_addr),
+				.i_wr_data(wr_data),
+				.i_rd_en(i_rd_en[w] && (read_bank_q == 1'b0)),
+				.i_rd_addr(i_rd_addr),
+				
+				.o_rd_data(bank0_rd_data),
+				.o_rd_valid(bank0_rd_valid)
+			);
+			
+			// SRAM bank 1
+			tensor_sram #(
+				.DATA_W(DATA_W),
+				.WORD(PART),
+				.DEPTH(DEPTH),
+				.ADDR_W(ADDR_W)
+			) u_bank1(
+				.i_clk(i_clk), .i_reset(i_reset),
+				.i_wr_en((read_bank_q == 1'b0) ? wr_en : {PART{1'b0}}),
+				.i_wr_addr(i_wr_addr),
+				.i_wr_data(wr_data),
+				.i_rd_en(i_rd_en[w] && (read_bank_q == 1'b1)),
+				.i_rd_addr(i_rd_addr),
+				
+				.o_rd_data(bank1_rd_data),
+				.o_rd_valid(bank1_rd_valid)
+			);
+			
+			assign word_valid[w] = bank0_rd_valid | bank1_rd_valid;
+			assign o_rd_data[w*PART*DATA_W +: PART*DATA_W] = bank0_rd_valid ? bank0_rd_data : bank1_rd_valid ? bank1_rd_data : {PART*DATA_W{1'b0}};
+		end
+	endgenerate
 endmodule
 `default_nettype wire

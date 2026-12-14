@@ -167,9 +167,9 @@ module tb_pc_to_fpga_layer_flow;
             request_payload[0] = 0; request_payload[1] = 0;
             request_payload[2] = 1; request_payload[3] = 2; request_payload[4] = 3;
             exchange(8'h08, 5, 8'h80, 2, 0, 0);
-            if (dut.u_core.u_layer.u_tile.g_ifmap_byte[0].u_ifmap_mem.u_bank1.mem[0] !== 1 ||
-                dut.u_core.u_layer.u_tile.g_ifmap_byte[1].u_ifmap_mem.u_bank1.mem[0] !== 2 ||
-                dut.u_core.u_layer.u_tile.g_ifmap_byte[2].u_ifmap_mem.u_bank1.mem[0] !== 3)
+            if (dut.u_core.u_layer.u_tile.u_ifmap_mem.g_word[0].u_bank1.mem[0][0 +: 8] !== 1 ||
+                dut.u_core.u_layer.u_tile.u_ifmap_mem.g_word[0].u_bank1.mem[0][8 +: 8] !== 2 ||
+                dut.u_core.u_layer.u_tile.u_ifmap_mem.g_word[0].u_bank1.mem[0][16 +: 8] !== 3)
                 $fatal(1, "WRITE_X bytes are not in IFMap staging bank");
         end
     endtask
@@ -179,9 +179,9 @@ module tb_pc_to_fpga_layer_flow;
             request_payload[0] = 0; request_payload[1] = 0;
             request_payload[2] = 4; request_payload[3] = 5; request_payload[4] = 6;
             exchange(8'h09, 5, 8'h80, 2, 0, 0);
-            if (dut.u_core.u_layer.u_tile.g_wgt_byte[0].u_wgt_mem.u_bank1.mem[0] !== 4 ||
-                dut.u_core.u_layer.u_tile.g_wgt_byte[1].u_wgt_mem.u_bank1.mem[0] !== 5 ||
-                dut.u_core.u_layer.u_tile.g_wgt_byte[2].u_wgt_mem.u_bank1.mem[0] !== 6)
+            if (dut.u_core.u_layer.u_tile.u_wgt_mem.g_word[0].u_bank1.mem[0][0 +: 8] !== 4 ||
+                dut.u_core.u_layer.u_tile.u_wgt_mem.g_word[0].u_bank1.mem[0][8 +: 8] !== 5 ||
+                dut.u_core.u_layer.u_tile.u_wgt_mem.g_word[0].u_bank1.mem[0][16 +: 8] !== 6)
                 $fatal(1, "WRITE_W bytes are not in Weight staging bank");
         end
     endtask

@@ -485,6 +485,12 @@ module tb_conv1d_tile_corner_unit #(
 		tile(7, 3, ARRAY_ROWS-1, ARRAY_COLS, MEM_DEPTH / 4 + 1, MEM_DEPTH / 8 + 3, 0);
 		report("C12 base ifmap/weight khac 0, le");
 
+		// Cửa sổ dài gần bằng DEPTH mà lệch hàng SRAM thì chiếm nhiều hơn FIFO một từ: không được treo
+		for (i = 0; i < 4; i = i + 1)
+			if (FEEDER_DEPTH + 2*ARRAY_ROWS + 4 < MEM_DEPTH && ARRAY_COLS*FEEDER_DEPTH + 4 < MEM_DEPTH)
+				tile(FEEDER_DEPTH - i, 1, ARRAY_ROWS, ARRAY_COLS, 3, 1 + i, 0);
+		report("C21 K = DEPTH-3..DEPTH, base lech hang SRAM");
+
 		tile(3, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0);
 		fill_and_swap(0, 0, 4, 1, 0);
 		run_tile(4, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0, 1);
@@ -558,7 +564,8 @@ module tb_conv1d_tile_corner_unit #(
 			row_len = rnd_range(1, (FEEDER_DEPTH < 64) ? FEEDER_DEPTH/2 : 32);
 			k = row_len * rnd_range(2, 7);
 			row_skip = row_len * rnd_range(1, 7);
-			while (k > FEEDER_DEPTH || k * ((row_len + dut.RD_BYTES - 1)/dut.RD_BYTES) > row_len * (FEEDER_DEPTH/4)) k = k - row_len;
+			// một hàng kernel chiếm nhiều nhất ceil((row_len + RD_BYTES - 1)/RD_BYTES) từ FIFO, do ib bất kỳ nên có thể lệch hàng
+			while (k > FEEDER_DEPTH || k * ((row_len + 2*dut.RD_BYTES - 2)/dut.RD_BYTES) > row_len * (FEEDER_DEPTH/4)) k = k - row_len;
 			st = row_len * rnd_range(1, 2);
 			ib = rnd_range(0, 9);
 			wb = rnd_range(0, 9);

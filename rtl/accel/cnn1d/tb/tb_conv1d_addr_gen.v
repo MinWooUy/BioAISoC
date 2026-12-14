@@ -528,7 +528,7 @@ endmodule
 
 
 // Phần tử j của đoạn r trong window w phải được đọc ở base + w*step + r*(row_len + row_skip) + j,
-// đúng thứ tự, không thiếu không thừa; lần đọc không vượt quá cuối đoạn.
+// đúng thứ tự, không thiếu không thừa; một lần đọc không vượt quá cuối hàng SRAM hay cuối đoạn.
 module agu_split_check #(parameter RD_BYTES = 1)(
     input wire i_go,
     output reg o_done,
@@ -539,14 +539,17 @@ module agu_split_check #(parameter RD_BYTES = 1)(
     reg [15:0] base = 0, k_len = 0, step = 0, nwin = 0, row_len = 0, row_skip = 0;
     wire [15:0] addr;
     wire valid, k_last;
+    localparam WORDS = (RD_BYTES <= 4) ? 1 : RD_BYTES/4;
+    wire [WORDS-1:0] words;
+    reg [WORDS-1:0] want_words;
     conv1d_address_generating #(.RD_BYTES(RD_BYTES)) dut(
         .i_clk(clk), .i_reset(reset), .i_start(start), .i_advance(adv),
         .i_base_addr(base), .i_k_len(k_len), .i_window_step(step), .i_num_windows(nwin),
         .i_row_len(row_len), .i_row_skip(row_skip),
-        .o_addr(addr), .o_valid(valid), .o_k_last(k_last),
+        .o_addr(addr), .o_words(words), .o_valid(valid), .o_k_last(k_last),
         .o_k_first(), .o_window_first(), .o_window_last(), .o_busy(), .o_done()
     );
-    integer t, w, r, j, rows, len, skip, seed, reads;
+    integer t, w, r, j, n, b, want, rows, len, skip, seed, reads;
     initial begin
         o_done = 0; o_errors = 0; seed = 7; reads = 0;
         wait(i_go);
@@ -565,11 +568,15 @@ module agu_split_check #(parameter RD_BYTES = 1)(
             @(negedge clk); start = 0;
             for (w = 0; w < nwin; w = w + 1)
                 for (r = 0; r < rows; r = r + 1)
-                    for (j = 0; j < len; j = j + RD_BYTES) begin
+                    for (j = 0; j < len; j = j + n) begin
+                        want = (base + w*step + r*(len + skip) + j) & 16'hFFFF;
+                        n = RD_BYTES - want % RD_BYTES;                             // tới cuối hàng SRAM
+                        want_words = 0;                                             // từ nào có ít nhất một phần tử cần dùng
+                        for (b = 0; b < n && j + b < len; b = b + 1) want_words[(want + b) % RD_BYTES * WORDS / RD_BYTES] = 1'b1;
                         while ($unsigned($random(seed)) % 4 == 0) @(negedge clk);   // SRAM bận
                         reads = reads + 1;
-                        if (!valid || addr !== ((base + w*step + r*(len + skip) + j) & 16'hFFFF) ||
-                            k_last !== (r == rows-1 && j + RD_BYTES >= len)) begin
+                        if (!valid || addr !== want[15:0] || words !== want_words ||
+                            k_last !== (r == rows-1 && j + n >= len)) begin
                             o_errors = o_errors + 1;
                             if (o_errors < 5) $display("[FAIL] RD_BYTES=%0d t=%0d w=%0d r=%0d j=%0d addr=%0d", RD_BYTES, t, w, r, j, addr);
                         end

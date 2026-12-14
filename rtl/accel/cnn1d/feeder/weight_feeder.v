@@ -4,8 +4,10 @@ module weight_feeder #(
 	parameter DEPTH = 16,
 	parameter RD_BYTES = 1, // số phần tử mỗi từ FIFO, lũy thừa của 2
 	parameter K_W = 16,
+	parameter ADDR_W = 16,
 	parameter ARRAY_COLS = 3,
-	parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS + 1)
+	parameter COL_W = (ARRAY_COLS <= 1) ? 1 : $clog2(ARRAY_COLS + 1),
+	parameter POS_W = (RD_BYTES == 1) ? 1 : $clog2(RD_BYTES)
 )(
 	input wire i_clk,
 	input wire i_reset,
@@ -20,6 +22,7 @@ module weight_feeder #(
 	// control
 	input wire i_start_tile,
 	input wire [COL_W-1:0] i_active_cols,
+	input wire [ADDR_W-1:0] i_base_addr,  // trọng số của làn c bắt đầu ở i_base_addr + c*i_k_len
 	input wire [K_W-1:0] i_k_len,
 	
 	// output lockstep
@@ -46,15 +49,14 @@ module weight_feeder #(
 	reg busy_q;
 	reg done_q;
 	
-	// Chỉ lấy từ mới ở FIFO khi k chia hết cho RD_BYTES; giữa từ thì không cần chờ FIFO
-	wire new_word = (k_cnt % RD_BYTES) == 0;
+	wire [ARRAY_COLS-1:0] lane_ready;
 	reg all_ready;
 	integer c;
 	always @(*)begin
 		all_ready = 1'b1;
 		for(c = 0; c < ARRAY_COLS; c = c + 1) begin
 			if(c < active_cols_q) begin
-				if(new_word && o_mem_empty[c]) all_ready = 1'b0;
+				if(!lane_ready[c]) all_ready = 1'b0;
 			end
 		end
 	end
@@ -70,6 +72,8 @@ module weight_feeder #(
 	assign o_busy = busy_q;
 	assign o_done = done_q;
 	
+	wire start = i_start_tile && !busy_q && (i_k_len != {K_W{1'b0}});
+	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			busy_q <= 1'b0;
@@ -82,7 +86,7 @@ module weight_feeder #(
 			done_q <= 1'b0;
 			
 			// Bắt đầu 1 tile mới
-			if(i_start_tile && !busy_q && (i_k_len != {K_W{1'b0}})) begin
+			if(start) begin
 				busy_q <= 1'b1;
 				k_cnt <= {K_W{1'b0}};
 				k_len_q <= i_k_len;
@@ -120,12 +124,16 @@ module weight_feeder #(
 	genvar i;
 	generate 
 		for(i = 0; i < ARRAY_COLS; i=i+1) begin: g_lane
+			wire [POS_W-1:0] start_pos = i_base_addr[POS_W-1:0] + i*i_k_len[POS_W-1:0];
 			feed_lane#(
 				.DATA_W(DATA_W), .RD_BYTES(RD_BYTES), .DEPTH(DEPTH), .LANE_N(i)
 			) u_lane(
 				.clk(i_clk), .reset(i_reset),
 				
-				.i_new_word(new_word),
+				.i_idle(!busy_q),
+				.i_start(start), .i_start_pos(start_pos),
+				.i_seg_last(1'b0), .i_seg_skip({POS_W{1'b0}}),   // trọng số luôn liền
+				.o_ready(lane_ready[i]),
 				.i_first(first_raw), .i_last(last_raw),
 				
 				.wr_en(i_wr_en[i]), .rd_en(lane_rd_en[i]),

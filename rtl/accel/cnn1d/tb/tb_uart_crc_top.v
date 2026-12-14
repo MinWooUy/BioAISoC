@@ -189,6 +189,8 @@ module tb_uart_crc_top;
         nack(8'h0d, 20, 2, "CONFIG row_skip ma row_len = 0");
         cfg11(1, 1, FEED, 1, 0); req[16] = 1; req[18] = 1;   // moi hang 1 byte chiem 1 tu FIFO, FIFO co FEED/4 tu
         nack(8'h0d, 20, 2, "CONFIG cua so khong vua FIFO");
+        cfg11(1, 1, 12, 3, 0); req[16] = 3; req[18] = 3;     // 4 hang 3 byte, co hang bat dau giua tu nen chiem 2 tu
+        nack(8'h0d, 20, 2, "CONFIG hang lech tu, khong vua FIFO");
         nack(8'h0e, 0, 3, "RUN sau CONFIG loi");
         // READ_FMAP sai tham so: RTL tra ma 3 (chu thich dau file ghi 2, xem log)
         req[0] = 0; req[1] = 0; req[2] = 0;
@@ -211,6 +213,12 @@ module tb_uart_crc_top;
         ok(8'h0a, 6);
         req[0] = 0; req[1] = 0; req[2] = s0;
         ok(8'h0b, 3);
+        // Cua so vua khit FIFO 4 tu: 4 hang 4 byte thang tu; 4 hang 2 byte chi lech 0 hoac 2 byte nen moi hang 1 tu
+        for (i = 11; i < 20; i = i + 1) req[i] = 0;
+        cfg11(1, 1, 16, 4, 0); req[16] = 4; req[18] = 4;
+        ok(8'h0d, 20);
+        cfg11(1, 1, 8, 2, 0); req[16] = 2; req[18] = 2;
+        ok(8'h0d, 20);
         cfg11(1, 1, 16, 16, 0);
         ok(8'h0d, 11);
         req[0] = 3;

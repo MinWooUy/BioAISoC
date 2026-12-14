@@ -2,7 +2,8 @@
 module conv1d_address_generating #(
 	parameter ADDR_W = 16,
 	parameter CFG_W = 16,
-	parameter RD_BYTES = 1 // số phần tử mỗi lần đọc, lũy thừa của 2
+	parameter RD_BYTES = 1, // số phần tử trong một hàng SRAM, lũy thừa của 2
+	parameter RD_WORDS = (RD_BYTES <= 4) ? 1 : RD_BYTES/4 // số từ 4 phần tử trong một hàng
 )(
 	input wire i_clk,
 	input wire i_reset,
@@ -24,6 +25,7 @@ module conv1d_address_generating #(
 	
 	// Address output
 	output wire [ADDR_W-1:0] o_addr,
+	output wire [RD_WORDS-1:0] o_words, // từ nào trong hàng có phần tử cần dùng
 	output wire o_valid,
 	
 	// Metadata
@@ -51,7 +53,8 @@ module conv1d_address_generating #(
 	// 	--> k_idx = kw_idx * Cin + cin_idx
 	// 	--> addr = base_addr + out_pos * stride * Cin + k_idx + (k_idx / i_row_len) * i_row_skip
 	//
-	// Mỗi lần đọc lấy RD_BYTES phần tử liền nhau; tới cuối đoạn thì lần đọc đó bị cắt ngắn.
+	// Mỗi lần đọc lấy trọn một hàng SRAM (RD_BYTES phần tử, thẳng hàng). o_addr là phần tử đầu tiên cần dùng trong hàng đó:
+	// nó chỉ lệch khỏi đầu hàng ở lần đọc đầu của một đoạn. Phần tử thừa ở đầu và cuối do feed_lane bỏ qua.
 	
 	reg [ADDR_W-1:0] window_base_q;
 	
@@ -80,9 +83,20 @@ module conv1d_address_generating #(
 	// Only ONE address addition
 	assign o_addr = window_base_q + offset_q;
 	
-	wire row_end = (row_skip_q != 0) && (row_left_q <= RD_BYTES);
-	wire [CFG_W-1:0] rd_len = row_end ? row_left_q : RD_BYTES;   // số phần tử của lần đọc này
+	wire [CFG_W-1:0] line_left = RD_BYTES - (o_addr % RD_BYTES);   // số phần tử từ o_addr tới cuối hàng SRAM
+	wire row_end = (row_skip_q != 0) && (row_left_q <= line_left);
+	wire [CFG_W-1:0] rd_len = row_end ? row_left_q : line_left;    // số phần tử dùng được của lần đọc này
 	wire k_last = (k_left_q <= rd_len);
+	
+	// Các phần tử cần dùng nằm ở vị trí first .. first + used - 1 của hàng
+	wire [CFG_W-1:0] first = o_addr % RD_BYTES;
+	wire [CFG_W-1:0] used = k_last ? k_left_q : rd_len;
+	genvar w;
+	generate
+		for(w = 0; w < RD_WORDS; w = w + 1) begin: g_word
+			assign o_words[w] = (RD_WORDS == 1) || ((first < 4*w + 4) && (first + used > 4*w));
+		end
+	endgenerate
 
 	// Metadata
 	assign o_k_first = busy_q && (offset_q == 0);
@@ -156,7 +170,7 @@ module conv1d_address_generating #(
 				else begin
 					offset_q <= offset_q + rd_len + (row_end ? row_skip_q : {ADDR_W{1'b0}});
 					k_left_q <= k_left_q - rd_len;
-					row_left_q <= row_end ? row_len_q : row_left_q - RD_BYTES;
+					row_left_q <= row_end ? row_len_q : row_left_q - line_left;
 				end
 			end
 		end

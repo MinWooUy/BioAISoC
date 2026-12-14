@@ -4,7 +4,8 @@ module conv1d_weight_loader #(
     parameter ADDR_W = 16,
     parameter CFG_W = 16,
 
-    parameter RD_BYTES = 1, // số phần tử mỗi lần đọc; DATA_W là độ rộng cả lần đọc
+    parameter RD_BYTES = 1, // số phần tử trong một hàng SRAM; DATA_W là độ rộng cả hàng
+    parameter RD_WORDS = (RD_BYTES <= 4) ? 1 : RD_BYTES/4, // số từ đọc riêng được trong một hàng
 
     parameter ARRAY_COLS = 3,
 
@@ -44,7 +45,7 @@ module conv1d_weight_loader #(
 
 	// WEIGHT SRAM READ INTERFACE
 
-    output wire o_sram_rd_en,
+    output wire [RD_WORDS-1:0] o_sram_rd_en,
 
     output wire [ADDR_W-1:0] o_sram_rd_addr,
 
@@ -95,6 +96,7 @@ module conv1d_weight_loader #(
 
 	// AGU
 	wire [ADDR_W-1:0] agu_addr;
+	wire [RD_WORDS-1:0] agu_words;
 	wire agu_valid;
 	wire agu_busy;
 	wire agu_done;
@@ -129,6 +131,7 @@ module conv1d_weight_loader #(
 		.i_num_windows(agu_num_windows),
 
 		.o_addr(agu_addr),
+		.o_words(agu_words),
 		.o_valid(agu_valid),
 		.o_k_first(agu_k_first),
 		.o_k_last(agu_k_last),
@@ -139,7 +142,7 @@ module conv1d_weight_loader #(
 	);
 
 	// SRAM request
-	assign o_sram_rd_en = issue;
+	assign o_sram_rd_en = issue ? agu_words : {RD_WORDS{1'b0}};
 	assign o_sram_rd_addr = agu_addr;
 
 	// FIFO write

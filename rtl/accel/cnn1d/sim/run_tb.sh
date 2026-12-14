@@ -9,7 +9,7 @@
 #   sim/run_tb.sh --gui  tb_ring_buffer     # mở ModelSim GUI, thêm mọi tín hiệu vào cửa sổ wave
 #   sim/run_tb.sh --param ARRAY_ROWS=7 --param ARRAY_COLS=7 tb_conv1d_tile_top
 #   MODEL=ppg WINDOWS=2 sim/run_tb.sh --iverilog tb_model_layers   # trọn một mạng (ecg | ppg), không nằm trong all
-#   EXPORT=../../../ml/export/ppg_v1 MODEL=ppg sim/run_tb.sh --iverilog tb_model_layers   # bộ trọng số khác bộ mặc định
+#   EXPORT=../../../ml/export/ppg_v0 MODEL=ppg sim/run_tb.sh --iverilog tb_model_layers   # bộ trọng số khác bộ mặc định
 #   DUMP=../../../build/dbg LAYERS=2 MODEL=ecg sim/run_tb.sh --iverilog tb_model_layers     # ghi đầu ra từng lớp để so bằng common/compare.py; chỉ chạy 2 lớp đầu
 #
 # Mã thoát: 0 khi mọi testbench PASS, 1 khi có testbench lỗi hoặc FAIL.

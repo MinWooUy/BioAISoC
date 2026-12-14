@@ -1,14 +1,14 @@
 `default_nettype none
 // conv1d_tile_top
 // 
-// 	 tensor_pingpong_buffer x RD_BYTES  <- raw X, mỗi khối 1 byte
+// 	 tensor_pingpong_buffer  <- raw X, mỗi hàng RD_BYTES byte
 // 
 // 	 conv1d_ifmap_feeder_top
 // 		 conv1d_ifmap_loader
 // 			AGU
 // 		 ifmap_feeder
 // 
-// 	 tensor_pingpong_buffer x RD_BYTES  <- packed W
+// 	 tensor_pingpong_buffer  <- packed W, mỗi hàng RD_BYTES byte
 // 
 // 	 conv1d_weight_feeder_top
 // 		 conv1d_weight_loader
@@ -175,8 +175,8 @@ module conv1d_tile_top #(
 	output wire o_dbg_rd_valid
 );
 	localparam BYTE_W = $clog2(RD_BYTES);
+	localparam RD_WORDS = (RD_BYTES <= 4) ? 1 : RD_BYTES/4;   // mỗi từ 4 byte của một hàng có chân đọc riêng
 	localparam FIFO_BYTES = FEEDER_DEPTH/4*RD_BYTES; // mỗi FIFO luôn có FEEDER_DEPTH/4 từ, vừa một khối M9K 36 bit
-	genvar n;
 
 	reg cfg_err_q;
 	assign o_cfg_err = cfg_err_q;
@@ -346,100 +346,76 @@ module conv1d_tile_top #(
 	// =====================================================
 	// IFMAP SRAM
 	// =====================================================
-	wire ifmap_ld_rd_en;
+	wire [RD_WORDS-1:0] ifmap_ld_rd_en;
 	wire [ADDR_W-1:0] ifmap_ld_rd_addr;
-	wire ifmap_sram_rd_en = ifmap_ld_rd_en | i_dbg_rd_en;
+	wire [RD_WORDS-1:0] ifmap_sram_rd_en = ifmap_ld_rd_en | {RD_WORDS{i_dbg_rd_en}};
 	wire [ADDR_W-1:0] ifmap_sram_rd_addr = i_dbg_rd_en ? i_dbg_rd_addr : ifmap_ld_rd_addr;
 	
 	wire signed [RD_BYTES*DATA_W-1:0] ifmap_sram_rd_data;
 	wire ifmap_sram_rd_valid;
 
-	assign o_dbg_rd_data = ifmap_sram_rd_data[DATA_W-1:0];
-	assign o_dbg_rd_valid = ifmap_sram_rd_valid;
+	// Byte ở địa chỉ a nằm ở hàng a / RD_BYTES, vị trí a % RD_BYTES. Mỗi lần đọc lấy một hàng, chỉ mở những từ 4 byte cần dùng; ghi thì từng byte.
+	tensor_pingpong_buffer #(
+		.DATA_W(DATA_W),
+		.WORD(RD_BYTES),
+		.DEPTH(IFMAP_MEM_DEPTH/RD_BYTES),
+		.ADDR_W(ADDR_W-BYTE_W)
+	) u_ifmap_mem(
+		.i_clk(i_clk),
+		.i_reset(i_reset),
+		.i_swap(i_ifmap_mem_swap),
+
+		.i_wr_en({{(RD_BYTES-1){1'b0}}, i_ifmap_mem_wr_en} << i_ifmap_mem_wr_addr[BYTE_W-1:0]),
+		.i_wr_addr(i_ifmap_mem_wr_addr[ADDR_W-1:BYTE_W]),
+		.i_wr_data({RD_BYTES{i_ifmap_mem_wr_data}}),
+
+		.i_rd_en(ifmap_sram_rd_en),
+		.i_rd_addr(ifmap_sram_rd_addr[ADDR_W-1:BYTE_W]),
+		.o_rd_data(ifmap_sram_rd_data),
+		.o_rd_valid(ifmap_sram_rd_valid),
+
+		.o_read_bank(o_ifmap_read_bank),
+		.o_write_bank(o_ifmap_write_bank)
+	);
 	
-	// Byte ở địa chỉ a nằm trong khối a % RD_BYTES, hàng a / RD_BYTES. Mỗi khối có địa chỉ hàng riêng nên đọc được
-	// RD_BYTES byte liền nhau từ địa chỉ BẤT KỲ: khối nào đứng trước byte đầu thì đọc hàng kế, rồi xoay lại cho đúng thứ tự.
-	wire [RD_BYTES*DATA_W-1:0] ifmap_byte;
-	wire [RD_BYTES-1:0] ifmap_byte_valid, ifmap_rbank, ifmap_wbank;
-	reg [BYTE_W-1:0] ifmap_sh_q;
-	always @(posedge i_clk) if(ifmap_sram_rd_en) ifmap_sh_q <= ifmap_sram_rd_addr[BYTE_W-1:0];
-	generate
-		for(n = 0; n < RD_BYTES; n = n + 1) begin : g_ifmap_byte
-			wire [ADDR_W-BYTE_W-1:0] rd_row = ifmap_sram_rd_addr[ADDR_W-1:BYTE_W] + (n < ifmap_sram_rd_addr[BYTE_W-1:0]);
-			tensor_pingpong_buffer #(
-				.DATA_W(DATA_W),
-				.DEPTH(IFMAP_MEM_DEPTH/RD_BYTES),
-				.ADDR_W(ADDR_W-BYTE_W)
-			) u_ifmap_mem(
-				.i_clk(i_clk),
-				.i_reset(i_reset),
-				.i_swap(i_ifmap_mem_swap),
-
-				.i_wr_en(i_ifmap_mem_wr_en && i_ifmap_mem_wr_addr[BYTE_W-1:0] == n),
-				.i_wr_addr(i_ifmap_mem_wr_addr[ADDR_W-1:BYTE_W]),
-				.i_wr_data(i_ifmap_mem_wr_data),
-
-				.i_rd_en(ifmap_sram_rd_en),
-				.i_rd_addr(rd_row),
-				.o_rd_data(ifmap_byte[n*DATA_W +: DATA_W]),
-				.o_rd_valid(ifmap_byte_valid[n]),
-
-				.o_read_bank(ifmap_rbank[n]),
-				.o_write_bank(ifmap_wbank[n])
-			);
-		end
-	endgenerate
-	wire [2*RD_BYTES*DATA_W-1:0] ifmap_turn = {2{ifmap_byte}} >> (ifmap_sh_q*DATA_W);
-	assign ifmap_sram_rd_data = ifmap_turn[RD_BYTES*DATA_W-1:0];
-	assign ifmap_sram_rd_valid = ifmap_byte_valid[0];
-	assign o_ifmap_read_bank = ifmap_rbank[0];
-	assign o_ifmap_write_bank = ifmap_wbank[0];
+	// Cổng debug trả về đúng một byte
+	reg [BYTE_W-1:0] dbg_pos_q;
+	always @(posedge i_clk) if(i_dbg_rd_en) dbg_pos_q <= i_dbg_rd_addr[BYTE_W-1:0];
+	assign o_dbg_rd_data = ifmap_sram_rd_data[dbg_pos_q*DATA_W +: DATA_W];
+	assign o_dbg_rd_valid = ifmap_sram_rd_valid;
 	
 	// =====================================================
 	// WEIGHT SRAM
 	// =====================================================
-	wire wgt_sram_rd_en;
+	wire [RD_WORDS-1:0] wgt_sram_rd_en;
 	wire [ADDR_W-1:0] wgt_sram_rd_addr;
 	
 	wire signed [RD_BYTES*DATA_W-1:0] wgt_sram_rd_data;
 	wire wgt_sram_rd_valid;
 	
-	// Chia khối giống ifmap
-	wire [RD_BYTES*DATA_W-1:0] wgt_byte;
-	wire [RD_BYTES-1:0] wgt_byte_valid, wgt_rbank, wgt_wbank;
-	reg [BYTE_W-1:0] wgt_sh_q;
-	always @(posedge i_clk) if(wgt_sram_rd_en) wgt_sh_q <= wgt_sram_rd_addr[BYTE_W-1:0];
-	generate
-		for(n = 0; n < RD_BYTES; n = n + 1) begin : g_wgt_byte
-			wire [ADDR_W-BYTE_W-1:0] rd_row = wgt_sram_rd_addr[ADDR_W-1:BYTE_W] + (n < wgt_sram_rd_addr[BYTE_W-1:0]);
-			tensor_pingpong_buffer #(
-				.DATA_W(DATA_W),
-				.DEPTH(WGT_MEM_DEPTH/RD_BYTES),
-				.ADDR_W(ADDR_W-BYTE_W)
-			) u_wgt_mem(
-				.i_clk(i_clk),
-				.i_reset(i_reset),
-				.i_swap(i_wgt_mem_swap),
+	// Xếp byte giống ifmap
+	tensor_pingpong_buffer #(
+		.DATA_W(DATA_W),
+		.WORD(RD_BYTES),
+		.DEPTH(WGT_MEM_DEPTH/RD_BYTES),
+		.ADDR_W(ADDR_W-BYTE_W)
+	) u_wgt_mem(
+		.i_clk(i_clk),
+		.i_reset(i_reset),
+		.i_swap(i_wgt_mem_swap),
 
-				.i_wr_en(i_wgt_mem_wr_en && i_wgt_mem_wr_addr[BYTE_W-1:0] == n),
-				.i_wr_addr(i_wgt_mem_wr_addr[ADDR_W-1:BYTE_W]),
-				.i_wr_data(i_wgt_mem_wr_data),
+		.i_wr_en({{(RD_BYTES-1){1'b0}}, i_wgt_mem_wr_en} << i_wgt_mem_wr_addr[BYTE_W-1:0]),
+		.i_wr_addr(i_wgt_mem_wr_addr[ADDR_W-1:BYTE_W]),
+		.i_wr_data({RD_BYTES{i_wgt_mem_wr_data}}),
 
-				.i_rd_en(wgt_sram_rd_en),
-				.i_rd_addr(rd_row),
-				.o_rd_data(wgt_byte[n*DATA_W +: DATA_W]),
-				.o_rd_valid(wgt_byte_valid[n]),
+		.i_rd_en(wgt_sram_rd_en),
+		.i_rd_addr(wgt_sram_rd_addr[ADDR_W-1:BYTE_W]),
+		.o_rd_data(wgt_sram_rd_data),
+		.o_rd_valid(wgt_sram_rd_valid),
 
-				.o_read_bank(wgt_rbank[n]),
-				.o_write_bank(wgt_wbank[n])
-			);
-		end
-	endgenerate
-	wire [2*RD_BYTES*DATA_W-1:0] wgt_turn = {2{wgt_byte}} >> (wgt_sh_q*DATA_W);
-	assign wgt_sram_rd_data = wgt_turn[RD_BYTES*DATA_W-1:0];
-	assign wgt_sram_rd_valid = wgt_byte_valid[0];
-	assign o_wgt_read_bank = wgt_rbank[0];
-	assign o_wgt_write_bank = wgt_wbank[0];
+		.o_read_bank(o_wgt_read_bank),
+		.o_write_bank(o_wgt_write_bank)
+	);
 	
 	// =====================================================
 	// IFMAP FEEDER TOP SIGNALS
