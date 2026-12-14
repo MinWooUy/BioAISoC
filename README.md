@@ -1,29 +1,28 @@
-﻿# BioAISoC
+# BioAISoC
 
-SoC AI cho tín hiệu y sinh (ECG, PPG): CPU RISC-V + bus AXI + bộ tăng tốc CNN1D,
-kèm model tự huấn luyện và mô hình thời gian phần cứng để khám phá không gian thiết kế (DSE) và đánh giá PPA.
+SoC AI cho tín hiệu y sinh (ECG, PPG): CPU RISC-V, bus AXI và bộ tăng tốc CNN1D cấu hình được theo từng lớp.
+Kèm mô hình tự huấn luyện và mô hình hiệu năng để chọn cấu hình phần cứng (DSE).
 
 ## Cây thư mục
 
-```
-config/            nguồn thông số phần cứng duy nhất (sinh RTL params, hw_contract.h, hw_presets.h)
-rtl/
-  accel/cnn1d/     bộ tăng tốc CNN1D (từ dự án môn học, giữ lịch sử)
-  cpu/rv32i_5st/   CPU RISC-V 5 tầng pipeline
-  bus/axi/         AXI4-Lite, AXI4 master/DMA, interconnect
-  periph/          uart, timer, gpio
-  mem/             SRAM/ROM
-  common/          fifo, đồng bộ, package
-  soc/             soc_top, giải mã địa chỉ
-fpga/de10_lite/    top wrapper, ràng buộc cho board
-sim/               unit/, accel/, soc/, vectors/
-sw/                firmware: bsp/, drivers/, apps/
-host/              công cụ PC qua UART
-ml/                huấn luyện: ecg/, ppg/, quant/, export/
-model/             c_ref/ (golden bit-exact), perf/ (tile planner + mô hình thời gian), common/ (debug.h, in bảng), test/
-dse/               quét cấu hình, kết quả PPA
-docs/              spec, memory map, quyết định thiết kế
-results/           chỉ giữ tóm tắt
+| Thư mục | Nội dung |
+|---|---|
+| `rtl/accel/cnn1d/` | Bộ tăng tốc CNN1D, testbench, top cho DE10-Lite. Giao thức UART: [comm/README.md](rtl/accel/cnn1d/comm/README.md) |
+| `rtl/cpu/rv32i_5st/` | CPU RISC-V 5 tầng pipeline |
+| `host/` | Chương trình PC chạy mạng trên board qua UART |
+| `ml/` | Huấn luyện, lượng tử hóa, xuất mô hình: [ml/README.md](ml/README.md) |
+| `model/` | Bản C khớp từng bit, mô hình chu kỳ và DSE: [model/README.md](model/README.md) |
+| `common/` | Gỡ lỗi (so bản C, RTL, board theo từng lớp) và vẽ hình: [common/README.md](common/README.md) |
+| `scripts/` | Chạy mô hình hiệu năng, tổng hợp sky130, lấy dữ liệu |
+| `docs/` | Đặc tả: [docs/README.md](docs/README.md) |
+| `config/`, `dse/`, `fpga/`, `results/`, `sim/`, `sw/`, `rtl/{bus,common,mem,periph,soc}/` | Chưa có mã, README ghi dự định |
+
+## Chạy nhanh
+
+```bash
+bash scripts/run_perf.sh                              # chọn cấu hình mảng PE
+rtl/accel/cnn1d/sim/run_tb.sh all                     # 27 testbench (ModelSim; thêm --iverilog để dùng Icarus)
+python host/ecg_layer_host.py COM4 --baud 1500000 --export ml/export/ecg_v1   # chạy trên DE10-Lite
 ```
 
-Nguồn gốc từng thư mục và các phụ thuộc còn treo: [docs/origin.md](docs/origin.md).
+Nguồn gốc mã: [docs/origin.md](docs/origin.md).

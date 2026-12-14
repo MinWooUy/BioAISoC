@@ -2,7 +2,7 @@
 """Minimal UART smoke test for the single-tile Conv1D FPGA accelerator.
 
 Example (Windows):
-    py comm/host/ecg_host.py COM4 --full
+    py host/ecg_host.py COM4 --full
 
 The test sends signed INT8 X=[1,-2,3,4,-1] and three length-3 filters,
 then checks the nine INT32 results returned by RUN_TILE.

@@ -15,6 +15,10 @@ Two modes:
         No board / pyserial needed: write the packet sequence (commands + expected
         replies) to a hex file so a testbench can replay it at packet level.
 
+Model and weights: --model ecg (default) or ppg; --export DIR is a folder with weights.h + golden/,
+e.g.  python ecg_layer_host.py COM4 --model ppg --export ml/export/ppg_v0 --record s07_sitting_128 --beat 0
+In PPG mode a "beat" is one 8 s window and the result is one INT32 that the host turns into BPM.
+
 Everything that depends on the synthesized hardware (PE array size, clock, UART baud,
 SRAM depths, limits) is read from the FPGA with the INFO command (0x15) and printed as
 reported.  With an older bitstream that does not know INFO, pass --array RxC (and
@@ -40,7 +44,6 @@ import math
 import re
 import struct
 import sys
-import textwrap
 import time
 import zlib
 from contextlib import contextmanager
@@ -51,9 +54,13 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common import compare  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 if not (ROOT / "export" / "weights.h").exists():           # started from another directory
     ROOT = Path.cwd()
+EXPORT_DIR = ROOT / "export"                               # weights.h + golden/, changed by --root / --export
 
 # ---- command codes (layer_cmd_controller) ----
 CMD_WRITE_X, CMD_WRITE_W, CMD_WRITE_BIAS, CMD_WRITE_SHIFT = 0x08, 0x09, 0x0A, 0x0B
@@ -85,6 +92,7 @@ F_OUT_INT32, F_ARGMAX, F_ROW_COMBINE, F_GAP_IN = 0x1, 0x2, 0x4, 0x8
 FLAG_NAMES = {F_OUT_INT32: "out_int32", F_ARGMAX: "argmax", F_ROW_COMBINE: "row_combine", F_GAP_IN: "gap_in"}
 F_BASES = 0x10            # INFO feature (not a CONFIG flag): CONFIG takes w_base / b_base -> weights resident on chip
 F_POOL_EVEN = 0x20        # INFO feature: a layer with pool uses the largest EVEN number of PE rows (7 -> 6), not 2
+F_DILATION = 0x40         # INFO feature: CONFIG takes row_len / row_skip (bytes 17..20) -> dilated kernels
 BIAS_DEPTH = 256          # bias RAM entries of that RTL (conv1d_layer_top BIAS_DEPTH)
 BANK_A, BANK_B = (0, 1, 2, 4, 5), (3,)   # resident layout: conv3 (12 KB) alone in bank B, the rest in bank A
 CLASSES = "NSVF"
@@ -102,11 +110,52 @@ LAYERS = [
     dict(name="fc2",   cout=4,  cin=32, kw=1, pool=0, gap=0, pad_next=0, out_len=1,
          flags=F_OUT_INT32 | F_ARGMAX),
 ]
+# PPG-CNN v0: 4 input channels, 256 samples, no RR branch (the 4 auxiliary bytes are 0), one INT32 output.
+PPG_LAYERS = [
+    dict(name="conv0", cout=16, cin=4,  kw=7, pool=1, gap=0, pad_next=2, out_len=256, flags=0),
+    dict(name="conv1", cout=32, cin=16, kw=5, pool=1, gap=0, pad_next=2, out_len=128, flags=0),
+    dict(name="conv2", cout=48, cin=32, kw=5, pool=1, gap=0, pad_next=1, out_len=64,  flags=0),
+    dict(name="conv3", cout=64, cin=48, kw=3, pool=0, gap=1, pad_next=0, out_len=32,  flags=0),
+    dict(name="fc1",   cout=32, cin=68, kw=1, pool=0, gap=0, pad_next=0, out_len=3,
+         flags=F_ROW_COMBINE | F_GAP_IN),
+    dict(name="fc2",   cout=1,  cin=32, kw=1, pool=0, gap=0, pad_next=0, out_len=1,
+         flags=F_OUT_INT32),
+]
+MODEL = "ecg"                                             # changed by select_model()
+DEFAULT_RECORD = {"ecg": "rec101_93600", "ppg": "s07_sitting_128"}
 N_LAYERS = len(LAYERS)
 FC1, FC2 = 4, 5
-POOL_SHAPES = [(16, 180), (32, 90), (64, 45)]            # (C, L) after pool of layer 0..2
 GAP_C = LAYERS[3]["cout"]                                 # GAP channels feeding FC1
 FC1_AUX_ADDR = 2 * LAYERS[FC1]["cin"] + GAP_C             # RR bytes: row 2, after the GAP part (= 200)
+
+
+def select_model(name: str, export_dir: Path):
+    """Switch the layer table and the weights/golden folder (call before load_model)."""
+    global MODEL, LAYERS, EXPORT_DIR
+    MODEL, EXPORT_DIR = name, Path(export_dir)
+    if name == "ppg":
+        LAYERS = PPG_LAYERS
+    read_dilations((EXPORT_DIR / "weights.h").read_text(encoding="utf-8"))
+
+
+def read_dilations(header: str):
+    """CONVn_DILATION in weights.h (absent = 1). Dilation also widens the padding written by the layer before."""
+    for n, L in enumerate(LAYERS):
+        m = re.search(rf"#define\s+CONV{n}_DILATION\s+(\d+)", header)
+        L["dilation"] = int(m.group(1)) if m else 1
+    for n in range(3):
+        LAYERS[n]["pad_next"] = same_pad(LAYERS[n + 1])
+
+
+def same_pad(L) -> int:
+    """Zero rows needed at each end of the input of layer L."""
+    return L["dilation"] * (L["kw"] // 2)
+
+
+def hr_bpm(y_i32: int) -> float:
+    """PPG output INT32 -> heart rate, scale and offset from golden/manifest.json."""
+    m = manifest()
+    return y_i32 * 2.0 ** -m["fc2_scale_exp"] + m["hr_offset_bpm"]
 
 
 def c_array(header: str, ctype: str, name: str) -> np.ndarray:
@@ -117,7 +166,7 @@ def c_array(header: str, ctype: str, name: str) -> np.ndarray:
 
 
 def load_model():
-    header = (ROOT / "export" / "weights.h").read_text(encoding="utf-8")
+    header = (EXPORT_DIR / "weights.h").read_text(encoding="utf-8")
     model = []
     for n, L in enumerate(LAYERS[:4]):
         w = c_array(header, "int8_t", f"CONV{n}_W").reshape(L["cout"], L["cin"], L["kw"])
@@ -160,29 +209,42 @@ def fc_forward(model, gap, rr):
 @lru_cache(maxsize=None)
 def _golden_file(record: str, name: str, dtype):
     """Whole golden array of one segment, read once (multi-beat runs index it many times)."""
-    return np.fromfile(ROOT / "export" / "golden" / f"{record}_beat_{name}.bin", dtype=dtype)
+    unit = "win" if MODEL == "ppg" else "beat"
+    return np.fromfile(EXPORT_DIR / "golden" / f"{record}_{unit}_{name}.bin", dtype=dtype)
+
+
+@lru_cache(maxsize=None)
+def manifest():
+    return json.loads((EXPORT_DIR / "golden" / "manifest.json").read_text(encoding="utf-8"))
 
 
 def golden_segments():
-    """[(record, n_beats)] from export/golden/manifest.json."""
-    m = json.loads((ROOT / "export" / "golden" / "manifest.json").read_text(encoding="utf-8"))
-    return [(s["name"], int(s["n_beats"])) for s in m["segments"]]
+    """[(record, n_beats)] from golden/manifest.json."""
+    count = "n_windows" if MODEL == "ppg" else "n_beats"
+    return [(s["name"], int(s[count])) for s in manifest()["segments"]]
 
 
 def load_beat(record: str, beat: int):
     def arr(name, dtype, shape):
         return _golden_file(record, name, dtype).reshape(shape)[beat]
 
-    z = arr("z_q", np.int8, (-1, 360)).astype(np.int64)
-    x0 = np.concatenate([np.zeros(3, np.int64), z, np.zeros(3, np.int64)])    # padding for K=7
+    first = LAYERS[0]
+    x = arr("x_q" if MODEL == "ppg" else "z_q", np.int8, (-1, first["cin"], first["out_len"])).astype(np.int64).T
+    pad0 = same_pad(first)
+    x0 = np.pad(x, ((pad0, pad0), (0, 0))).reshape(-1)                        # channel-last, padding for Kw
     expect = []
-    for n, (shape, L) in enumerate(zip(POOL_SHAPES, LAYERS[:3])):
-        p = arr(f"pool{n}", np.int8, (-1, *shape)).astype(np.int64).T          # (L, C)
+    for n, L in enumerate(LAYERS[:3]):
+        p = arr(f"pool{n}", np.int8, (-1, L["cout"], L["out_len"] // 2)).astype(np.int64).T   # (L, C)
         pad = L["pad_next"]
         expect.append(np.pad(p, ((pad, pad), (0, 0))).reshape(-1))
     gap = arr("gap", np.int32, (-1, 64)).astype(np.int64)
+    h = arr("fc1", np.int8, (-1, 32)).astype(np.int64)
+    if MODEL == "ppg":                                     # no RR branch, no argmax; label = reference HR in BPM
+        fc = dict(rr=np.zeros(4, np.int64), h=h, logits=arr("out_i32", np.int32, (-1, 1)).astype(np.int64),
+                  pred=0, label=float(arr("hr_gt", np.float32, (-1,))))
+        return x0, expect, gap, fc
     fc = dict(rr=arr("rr_q", np.int8, (-1, 4)).astype(np.int64),
-              h=arr("fc1", np.int8, (-1, 32)).astype(np.int64),
+              h=h,
               logits=arr("logits", np.int32, (-1, 4)).astype(np.int64),
               pred=int(arr("pred", np.int8, (-1,))), label=int(arr("label", np.int8, (-1,))))
     return x0, expect, gap, fc
@@ -384,7 +446,7 @@ def query_hw(dev, log, args):
     fb_rows, fb_cols = args.array if args.array else (3, 3)
     fallback = HwInfo.assumed(fb_rows, fb_cols, int(args.clk_mhz * 1e6), args.baud)
     if isinstance(dev, DryRunDevice):
-        fallback.features = F_OUT_INT32 | F_ARGMAX | F_ROW_COMBINE | F_GAP_IN | F_BASES | F_POOL_EVEN   # trace for the current RTL
+        fallback.features = F_OUT_INT32 | F_ARGMAX | F_ROW_COMBINE | F_GAP_IN | F_BASES | F_POOL_EVEN | F_DILATION   # newest RTL
         return fallback, "ASSUMED (dry run, no board)", ["values taken from --array / --clk-mhz"]
     try:
         hw = HwInfo.from_payload(dev.exchange(CMD_INFO, b"", RSP_RESULT))
@@ -463,6 +525,8 @@ def fit_problems(L, hw, x_len, T_out, C_out):
     if missing:
         p.append(f"needs CONFIG flags {flag_text(missing)}, the bitstream reports {flag_text(hw.features)} "
                  f"(INFO version {hw.version}{'' if hw.reported else ', assumed'}): rebuild with the FC RTL")
+    if L["dilation"] > 1 and not hw.features & F_DILATION:
+        p.append(f"needs dilation {L['dilation']}, the bitstream does not report it (INFO bit 6)")
     if L["flags"] & F_ROW_COMBINE and hw.rows < 3:
         p.append(f"row_combine needs >= 3 PE rows, the array has {hw.rows}")
     return p
@@ -496,6 +560,8 @@ class LayerRunner:
         self.log = log
         self.hw = hw
         self.dump_dir = dump_dir
+        self.points = None           # --dump: folder that receives every layer output read back
+        self.sample = 0              # number used in the --dump file names (the beat)
         self.wchunk = hw.max_payload - 2                       # payload = addr:u16 + data
         self.bchunk = min(32, (hw.max_payload - 2) // 4)       # INT32 bias values per packet
         self.rchunk = min(250, hw.max_payload)                 # READ_FMAP bytes per packet
@@ -582,125 +648,31 @@ class LayerRunner:
                               RSP_ACK, note=f"channels {off}..{off + len(part) - 1}")
 
     # ---- comparison ----
+    def show(self, result):
+        """Print a common.compare result under "Verify"."""
+        self.kv("Verify", result.summary)
+        for line in result.lines():
+            self.sub(line)
+        return result.ok
+
     def compare_map(self, name, got, exp, C, pad, rpt):
         """Compare a layer output (T x C, channel-last) with golden; describe where/how it differs."""
-        W = lambda s: self.log.out(f"   {'':<12}{s}")          # noqa: E731 - detail line under "Verify"
-        if len(got) != len(exp):
-            self.kv("Verify", f"[FAIL] {name}: received {len(got)} B, expected {len(exp)} B (wrong size)")
-            return False
-        G = np.frombuffer(bytes(got), np.uint8).view(np.int8).reshape(-1, C).astype(np.int64)
-        E = np.frombuffer(bytes(exp), np.uint8).view(np.int8).reshape(-1, C).astype(np.int64)
-        T = G.shape[0]
-        bad = G != E
-        nb = int(bad.sum())
-        if nb == 0:
-            self.kv("Verify", f"[PASS] {G.size:,}/{G.size:,} B match golden "
-                              f"({T} x {C}, {int((E != 0).sum()):,} non-zero)")
-            return True
-
-        D = G - E
-        self.kv("Verify", f"[FAIL] {name}: {nb:,}/{G.size:,} B differ ({100.0 * nb / G.size:.1f}%), "
-                          f"{T} positions x {C} channels")
-
-        per_c = bad.sum(axis=0)
-        bad_c = [int(c) for c in np.where(per_c > 0)[0]]
-        if len(bad_c) == C:
-            W(f"by channel : EVERY channel has errors (min {int(per_c.min())}, max {int(per_c.max())} per channel)")
-        else:
-            lst = ", ".join(f"c{c}:{int(per_c[c])}" for c in bad_c[:16]) + (" ..." if len(bad_c) > 16 else "")
-            W(f"by channel : {len(bad_c)}/{C} channels have errors -> {lst}")
-            good = [c for c in range(C) if per_c[c] == 0]
-            W(f"             fully correct: {good if len(good) <= 16 else f'{len(good)} channels'}")
-
-        ts = np.where(bad.any(axis=1))[0]
-        in_pad = int(bad[[t for t in range(T) if t < pad or t >= T - pad]].sum()) if pad else 0
-        W(f"by position: {len(ts)}/{T} positions have errors, first t={int(ts[0])}, last t={int(ts[-1])}"
-          f"{f', {in_pad} of them in the padding' if pad else ''}")
-
-        first = np.argwhere(bad)
-        W("first mismatches:")
-        for t, c in first[:6]:
-            W(f"  t={int(t):4d} c={int(c):3d}   got={int(G[t, c]):5d}  exp={int(E[t, c]):5d}  diff={int(D[t, c]):+d}")
-
-        t0 = int(first[0][0])
-        w = min(C, 16)
-        W(f"row t={t0} (channels 0..{w - 1}):")
-        W("  got : " + " ".join(f"{int(v):4d}" for v in G[t0, :w]))
-        W("  exp : " + " ".join(f"{int(v):4d}" for v in E[t0, :w]))
-        W("  diff: " + " ".join("   ^" if b else "    " for b in bad[t0, :w]))
-
-        hints = []
-        if not G.any():
-            hints.append("Output is ALL ZERO: fmap_writer wrote nothing, wrong bank read (no swap), or RUN did not really run.")
-        else:
-            for s in (1, -1, 2, -2):
-                lo, hi = (s, T) if s > 0 else (0, T + s)
-                if (G[lo:hi] == np.roll(E, s, axis=0)[lo:hi]).mean() > 0.9:
-                    hints.append(f"Output MATCHES golden shifted by {s:+d} position(s) in t: wrong write address/order (out_pos, padding, pool).")
-            if C > 1:
-                for s in (1, -1):
-                    if (G == np.roll(E, s, axis=1)).mean() > 0.9:
-                        hints.append(f"Output MATCHES golden shifted by {s:+d} channel(s): wrong column/channel index on write.")
-        if 0 < len(bad_c) < C:
-            mods = {c % self.hw.cols for c in bad_c}
-            if len(mods) == 1:
-                hints.append(f"All errors in channels with c % {self.hw.cols} == {mods.pop()}: suspect ONE PE COLUMN "
-                             f"(its weights/bias/shift) of the {self.hw.rows}x{self.hw.cols} array.")
-        inner = [int(t) - pad for t in ts if pad <= t < T - pad]
-        if rpt > 1 and len(inner) > 1 and len({v % rpt for v in inner}) == 1:
-            hints.append(f"All errors in tile row {inner[0] % rpt} of {rpt}: suspect ONE PE ROW (or the max branch of the pool pair).")
-        if int(np.abs(D[bad]).max()) <= 1:
-            hints.append("Only +-1 off: suspect rounding (rshift_round), shift off by one, or bias.")
-        if (G[bad] == 0).mean() > 0.8:
-            hints.append("Most wrong bytes are got=0 (expected non-zero): ReLU/clamp too aggressive, or the writer skipped those positions.")
-        if pad and in_pad == nb:
-            hints.append("Errors only in the padding: wrong number of pad rows (row_pad) or zero-fill.")
-        if hints:
-            W("hints:")
-            for h in hints:
-                for i, ln in enumerate(textwrap.wrap(h, 58)):
-                    W(("  - " if i == 0 else "    ") + ln)
-
-        if self.dump_dir:
+        result = compare.compare_map(name, got, exp, C, pad, rpt, (self.hw.rows, self.hw.cols))
+        self.show(result)
+        if not result.ok and self.dump_dir and len(got) == len(exp):
             p = Path(self.dump_dir) / f"{name.replace(' ', '_')}_got_exp.npz"
-            np.savez(p, got=G, exp=E)
-            W(f"got/exp arrays saved: {p}")
-        return False
-
-    def compare_gap(self, got, gap):
-        exp = np.array([int(v) & 0xFFFF for v in gap], dtype=np.int64)
-        G = np.array(struct.unpack(f"<{len(got) // 2}H", bytes(got)), dtype=np.int64)
-        W = lambda s: self.log.out(f"   {'':<12}{s}")          # noqa: E731
-        if len(G) != len(exp):
-            self.kv("Verify", f"[FAIL] GAP: received {len(G)} channels, expected {len(exp)}")
-            return False
-        bad = np.where(G != exp)[0]
-        if len(bad) == 0:
-            self.kv("Verify", f"[PASS] {len(exp)}/{len(exp)} GAP channels match golden "
-                              f"(values {int(exp.min())}..{int(exp.max())})")
-            return True
-        D = G - exp
-        self.kv("Verify", f"[FAIL] GAP: {len(bad)}/{len(exp)} channels differ")
-        for c in bad[:8]:
-            W(f"  c={int(c):3d}   got={int(G[c]):6d}  exp={int(exp[c]):6d}  diff={int(D[c]):+d}")
-        hints = []
-        if not G.any():
-            hints.append("GAP is all zero: writer GAP mode is not accumulating, or layer 3 did not run.")
-        if len(set(D[bad].tolist())) == 1:
-            hints.append(f"Every wrong channel is off by the same constant ({int(D[bad[0]]):+d}): suspect bias, or one position missing/extra.")
-        if (np.abs(D[bad]) <= np.maximum(1, exp[bad] // 100)).all():
-            hints.append("Small error (<1%): a few input values from layer 2 -> layer 3 are wrong, not the accumulation itself.")
-        if hints:
-            W("hints:")
-            for h in hints:
-                for i, ln in enumerate(textwrap.wrap(h, 58)):
-                    W(("  - " if i == 0 else "    ") + ln)
-        return False
+            shape = (-1, C)
+            np.savez(p, got=np.frombuffer(got, np.int8).reshape(shape).astype(np.int64),
+                     exp=np.frombuffer(exp, np.int8).reshape(shape).astype(np.int64))
+            self.sub(f"got/exp arrays saved: {p}")
+        return result.ok
 
     def compare_logits(self, got):
         """FC2 output: 4 x INT32 LE logits + argmax byte, against golden logits / pred (and the true label)."""
         fc = self.fc
         n_out = len(fc["logits"])
+        if MODEL == "ppg":
+            return self.compare_hr(got)
         if len(got) != 4 * n_out + 1:
             self.kv("Verify", f"[FAIL] logits: received {len(got)} B, expected {4 * n_out + 1} B")
             return False
@@ -720,6 +692,19 @@ class LayerRunner:
             self.sub("logits match but the argmax byte does not: check the argmax compare/tie rule or the address 4*cout.")
         return ok_l and ok_p
 
+    def compare_hr(self, got):
+        """PPG FC2 output: one INT32 LE, no argmax byte."""
+        want = int(self.fc["logits"][0])
+        if len(got) != 4:
+            self.kv("Verify", f"[FAIL] output: received {len(got)} B, expected 4 B")
+            return False
+        y = struct.unpack("<i", got)[0]
+        self.last_out = ([y], 0)
+        self.kv("Verify", f"[{'PASS' if y == want else 'FAIL'}] INT32 output: got {y}, exp {want}")
+        self.sub(f"= {hr_bpm(y):.2f} BPM, reference (ECG) {self.fc['label']:.2f} BPM "
+                 f"(the difference is a model property, not a hardware error)")
+        return y == want
+
     # ---- one layer ----
     def run_layer(self, n, L, x, expect, gap, first):
         d, hw = self.dev, self.hw
@@ -729,13 +714,14 @@ class LayerRunner:
                "golden output of layer %d" % (n - 1) if (first and n) else
                "x0 (z_q + zero pad)" if first else "output of layer %d (already in SRAM)" % (n - 1))
         dst = (f"GAP, {L['cout']} channels (u16)" if L["gap"] else
-               f"{L['cout']} x INT32 logits + argmax byte = {C_out} B" if L["flags"] & F_OUT_INT32 else
+               f"{L['cout']} x INT32 output{' + argmax byte' if L['flags'] & F_ARGMAX else ''} = {C_out} B"
+               if L["flags"] & F_OUT_INT32 else
                f"{T_out} x {C_out} = {T_out * C_out:,} B (with padding)")
         self.log.out("")
         self.log.out("-" * WIDTH)
         self.log.out(f" LAYER {n}   {L['name']}")
         self.log.out("-" * WIDTH)
-        self.kv("Shape", f"Cin {L['cin']} -> Cout {L['cout']}, Kw {L['kw']} (K={L['k']}), out_len {L['out_len']}, "
+        self.kv("Shape", f"Cin {L['cin']} -> Cout {L['cout']}, Kw {L['kw']}{' dilation ' + str(L['dilation']) if L['dilation'] > 1 else ''} (K={L['k']}), out_len {L['out_len']}, "
                          f"{'pool 2' if L['pool'] else 'GAP' if L['gap'] else 'no pool'}, pad {L['pad_next']}"
                          f"{', flags ' + flag_text(L['flags']) if L['flags'] else ''}")
         if n == FC1:
@@ -767,9 +753,11 @@ class LayerRunner:
                                  f"{GAP_C} GAP slots); gap_in packs GAP into rows 0-1 and swaps"]):
                     self.write_bytes(CMD_WRITE_X, rr, base=FC1_AUX_ADDR)
             elif first:
-                cin = L["cin"]
+                cin, pad0 = L["cin"], same_pad(L)
+                src_detail = (f"x0 = input window + {pad0} zero rows each side (pad for Kw={L['kw']})" if n == 0 else
+                              f"golden output of layer {n - 1} (padding included)")
                 with self.phase("A", "Load input X -> ifmap SRAM, swap",
-                                [f"source: {'x0 = z_q (360) + 3 zeros each side (pad for K=7)' if n == 0 else f'golden output of layer {n - 1} (padding included)'}",
+                                [f"source: {src_detail}",
                                  f"shape : {len(x) // cin} positions x {cin} channels = {len(x):,} B | {stats(x)}"]):
                     self.write_bytes(CMD_WRITE_X, x)
                     d.exchange(CMD_SWAP, bytes((1,)), RSP_ACK, note="x_swap (bit0)")
@@ -806,10 +794,14 @@ class LayerRunner:
                 if L["preshift"] is not None:                    # SG of row_combine, at shift address COUT_MAX + c
                     self.write_bytes(CMD_WRITE_SHIFT, L["preshift"], base=hw.cout_max)
 
-            # [D] config (12th byte = flags, 13..16 = w_base, b_base; shorter forms for old bitstreams)
+            # [D] config (12th byte = flags, 13..16 = w_base, b_base, 17..20 = row_len, row_skip;
+            #     shorter forms for old bitstreams)
             cfg = struct.pack("<HHHHBBB", L["out_len"], L["cout"], L["k"], L["step"], L["pool"], L["gap"], L["pad_next"])
-            if self.resident:
-                cfg += struct.pack("<BHH", L["flags"], self.layout[n]["w_base"], self.layout[n]["b_base"])
+            if self.resident or L["dilation"] > 1:
+                lay = self.layout[n] if self.resident else dict(w_base=0, b_base=0)
+                cfg += struct.pack("<BHH", L["flags"], lay["w_base"], lay["b_base"])
+                if L["dilation"] > 1:
+                    cfg += struct.pack("<HH", L["cin"], (L["dilation"] - 1) * L["cin"])
             elif L["flags"]:
                 cfg += bytes((L["flags"],))
             with self.phase("D", "CONFIG layer",
@@ -830,7 +822,8 @@ class LayerRunner:
                 self.skipped("F", "Read output (skipped: --fast)")
             elif n != 3:
                 exp = (u8(expect[n]) if n < 3 else u8(self.fc["h"]) if n == FC1 else
-                       struct.pack(f"<{L['cout']}i", *[int(v) for v in self.fc["logits"]]) + bytes((self.fc["pred"],)))
+                       struct.pack(f"<{L['cout']}i", *[int(v) for v in self.fc["logits"]])
+                       + (bytes((self.fc["pred"],)) if L["flags"] & F_ARGMAX else b""))
                 got_all = bytearray()
                 with self.phase("F", f"Read output ({T_out} x {C_out}) from ifmap SRAM",
                                 [f"{len(exp):,} B in packets of up to {self.rchunk} B"]):
@@ -849,6 +842,10 @@ class LayerRunner:
                 self.log.out(f"      {line}")
             return False, 0, plan
 
+        if self.points and not skip_read:
+            data = got if n == 3 else got_all
+            (self.points / f"s{self.sample:03d}_l{n}_out.bin").write_bytes(bytes(data))
+
         self.log.out("")
         util = 100.0 * plan["macs"] / (cycles * hw.pes) if cycles else 0.0
         self.kv("Run", f"status {status} ({'OK' if status == 0 else 'writer OVERRUN'}) | {cycles:,} cycles = "
@@ -865,7 +862,7 @@ class LayerRunner:
         elif n == FC2:
             ok = self.compare_logits(bytes(got_all)) and ok
         else:
-            ok = self.compare_gap(got, gap) and ok
+            ok = self.show(compare.compare_gap(got, exp)) and ok
         self.log.out(f" LAYER {n}: {'PASS' if ok else 'FAIL'}")
         return ok, cycles, plan
 
@@ -993,13 +990,37 @@ def macro_f1(conf):
     return (sum(used) / len(used) if used else 0.0), f1
 
 
-def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=True):
+def report_classes(log, conf, n_label_vs_gold, done):
+    """ECG: label agreement, accuracy and confusion matrix of the beats that were run."""
+    n_lab = sum(map(sum, conf))                               # beats that returned a label (no link error)
+    log.out(f"   {'Argmax':<14}{n_label_vs_gold}/{n_lab} FPGA labels = golden model labels"
+            f"{f' ({done - n_lab} beat(s) without a label: link error)' if n_lab < done else ''}")
+    acc = sum(conf[c][c] for c in range(4))
+    mf1, f1s = macro_f1(conf)
+    if n_lab:
+        log.out(f"   {'Model':<14}{acc}/{n_lab} = {100.0 * acc / n_lab:.1f}% labels correct vs the TRUE label, "
+                f"macro-F1 {mf1:.3f}")
+    log.out(f"   {'':<14}(model property, not a hardware result: the golden segments are DS1 records the final")
+    log.out(f"   {'':<14} model was trained on, so this is NOT a generalization score; see DS2: macro-F1 0.603)")
+    log.out("")
+    log.out(f"   Confusion (rows true, columns FPGA):   {'   '.join(CLASSES)}    recall   F1")
+    for c in range(4):
+        t = sum(conf[c])
+        present = t or any(conf[r][c] for r in range(4))
+        log.out(f"   {'':<24}{CLASSES[c]}    " + " ".join(f"{v:>4}" for v in conf[c])
+                + f"   {f'{100.0 * conf[c][c] / t:5.1f}%' if t else '    - '}  {f'{f1s[c]:.3f}' if present else '  -'}")
+
+
+def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=True, points=None):
     """Run conv0..fc2 for every (record, beat) and summarize. Returns True when every beat is bit-exact."""
     mem = MemLog()
     runner = LayerRunner(dev, mem, hw)
     runner.fast = not check_layers
+    runner.points = points
     why = runner.enable_resident(model) if resident and hw.features & F_BASES else "not supported / disabled"
     log.out(f"   {'Weights':<14}{'resident: loaded once, then only input + commands per beat' if runner.resident else f're-sent every beat ({why})'}")
+    ppg = MODEL == "ppg"
+    hr_err = []                                              # PPG: |FPGA - reference| in BPM
     conf = [[0] * 4 for _ in range(4)]                       # rows: true label, cols: FPGA argmax
     per_rec = {}
     rows, failures = [], []
@@ -1017,6 +1038,7 @@ def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=Tru
             t0 = time.monotonic()
             err = ""
             try:
+                runner.sample = beat
                 ok = runner.run(model, x0, expect, gap, fc, FC2, 0)
             except Exception as e:                       # noqa: BLE001 - serial/protocol error: report, continue
                 ok, err = False, f"{type(e).__name__}: {e}"
@@ -1028,17 +1050,25 @@ def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=Tru
             done += 1
             n_exact += exact
             tot_cycles += cycles
-            if 0 <= pred < 4:
+            if ppg:
+                true_txt, gold_txt = f"{fc['label']:.1f}", f"{hr_bpm(int(fc['logits'][0])):.1f}"
+                fpga_txt = f"{hr_bpm(got[0][0]):.1f}" if got else "-"
+                if got:
+                    hr_err.append(abs(hr_bpm(got[0][0]) - fc["label"]))
+            else:
+                true_txt, gold_txt = CLASSES[fc["label"]], CLASSES[fc["pred"]]
+                fpga_txt = CLASSES[pred] if 0 <= pred < 4 else "-"
+            if not ppg and 0 <= pred < 4:
                 conf[fc["label"]][pred] += 1
                 n_label_vs_gold += pred == fc["pred"]
             r = per_rec.setdefault(rec, [0, 0])
             r[0] += 1
             r[1] += exact
             res = "PASS" if exact else ("LINK ERR" if not got else "FAIL")
-            log.out(f" {i + 1:>4}/{len(targets):<4}  {rec:<14}{beat:>5}   {CLASSES[fc['label']]}     {CLASSES[fc['pred']]}     "
-                    f"{CLASSES[pred] if 0 <= pred < 4 else '-'}   {res:<8}{cycles:>11,}{wall:>7.2f}s")
-            rows.append(dict(record=rec, beat=beat, label=CLASSES[fc["label"]], golden_pred=CLASSES[fc["pred"]],
-                             fpga_pred=CLASSES[pred] if 0 <= pred < 4 else "", bit_exact=int(exact),
+            log.out(f" {i + 1:>4}/{len(targets):<4}  {rec:<14}{beat:>5}   {true_txt:<5} {gold_txt:<5} {fpga_txt:<5}"
+                    f"{res:<8}{cycles:>10,}{wall:>7.2f}s")
+            rows.append(dict(record=rec, beat=beat, label=true_txt, golden_pred=gold_txt,
+                             fpga_pred=fpga_txt if fpga_txt != "-" else "", bit_exact=int(exact),
                              logits=" ".join(map(str, got[0])) if got else "", golden_logits=" ".join(map(str, fc["logits"])),
                              cycles=cycles, wall_s=round(wall, 3), error=err))
             if not exact:
@@ -1065,25 +1095,15 @@ def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=Tru
     if not done:
         log.out(" No beat was run.")
         return False
-    log.out(f"   {'Hardware':<14}{n_exact}/{done} beats bit-exact with the golden (logits + argmax)"
+    what = "windows bit-exact with the golden (INT32 output)" if ppg else "beats bit-exact with the golden (logits + argmax)"
+    log.out(f"   {'Hardware':<14}{n_exact}/{done} {what}"
             f"{'' if n_exact == done else f'  -> {done - n_exact} FAILED'}")
-    n_lab = sum(map(sum, conf))                               # beats that returned a label (no link error)
-    log.out(f"   {'Argmax':<14}{n_label_vs_gold}/{n_lab} FPGA labels = golden model labels"
-            f"{f' ({done - n_lab} beat(s) without a label: link error)' if n_lab < done else ''}")
-    acc = sum(conf[c][c] for c in range(4))
-    mf1, f1s = macro_f1(conf)
-    if n_lab:
-        log.out(f"   {'Model':<14}{acc}/{n_lab} = {100.0 * acc / n_lab:.1f}% labels correct vs the TRUE label, "
-                f"macro-F1 {mf1:.3f}")
-    log.out(f"   {'':<14}(model property, not a hardware result: the golden segments are DS1 records the final")
-    log.out(f"   {'':<14} model was trained on, so this is NOT a generalization score; see DS2: macro-F1 0.603)")
-    log.out("")
-    log.out(f"   Confusion (rows true, columns FPGA):   {'   '.join(CLASSES)}    recall   F1")
-    for c in range(4):
-        t = sum(conf[c])
-        present = t or any(conf[r][c] for r in range(4))
-        log.out(f"   {'':<24}{CLASSES[c]}    " + " ".join(f"{v:>4}" for v in conf[c])
-                + f"   {f'{100.0 * conf[c][c] / t:5.1f}%' if t else '    - '}  {f'{f1s[c]:.3f}' if present else '  -'}")
+    if ppg:
+        if hr_err:
+            log.out(f"   {'Model':<14}MAE {sum(hr_err) / len(hr_err):.2f} BPM vs the ECG reference over {len(hr_err)} windows")
+            log.out(f"   {'':<14}(model property, before the per-session smoothing done on the CPU)")
+    else:
+        report_classes(log, conf, n_label_vs_gold, done)
     log.out("")
     log.out("   Per record:  " + "  ".join(f"{r} {p}/{n}" for r, (n, p) in per_rec.items()))
     log.out(f"   {'Compute':<14}{ms(tot_cycles / done, hw.clk_hz):.2f} ms per beat on the FPGA (average)")
@@ -1098,6 +1118,15 @@ def run_multi(dev, log, hw, model, targets, check_layers, csv_path, resident=Tru
     if csv_path and rows:
         log.out(f"   {'CSV':<14}{csv_path}")
     return n_exact == done == len(targets)
+
+
+def dump_folder(args):
+    """Create <--dump>/board and return it, or None."""
+    if not args.dump:
+        return None
+    folder = Path(args.dump) / "board"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def main_multi(args, model):
@@ -1121,6 +1150,9 @@ def main_multi(args, model):
         if not ((h_ref == fc["h"]).all() and (lg_ref == fc["logits"]).all() and pred_ref == fc["pred"]):
             print(f"fc_forward() does not reproduce the golden at {rec} beat {b}", file=sys.stderr)
             return 2
+    if args.dump and (args.all or not args.check_layers):
+        print("--dump needs --beats with --check-layers (file names carry the beat number only)", file=sys.stderr)
+        return 2
     if not args.sim and not args.port:
         print("a COM port or --sim is required", file=sys.stderr)
         return 2
@@ -1133,7 +1165,7 @@ def main_multi(args, model):
         base = out_dir / f"multi_{tag}{'_sim' if args.sim else ''}_{stamp}"
         log_path, csv_path = base.with_suffix(".log"), base.with_suffix(".csv")
     log = Log(log_path, verbose=args.verbose)
-    banner(log, "ECG CNN1D ACCELERATOR - MULTI-BEAT TEST (conv0 .. fc2 + argmax)")
+    banner(log, f"{MODEL.upper()} CNN1D ACCELERATOR - MULTI-BEAT TEST (conv0 .. fc2{'' if MODEL == 'ppg' else ' + argmax'})")
     log.out(" Run")
     log.out(f"   {'Date':<13}{datetime.now():%Y-%m-%d %H:%M:%S}")
     log.out(f"   {'Port':<13}{'simulated FPGA (--sim)' if args.sim else f'{args.port} @ {args.baud} baud'}")
@@ -1158,7 +1190,7 @@ def main_multi(args, model):
                     f"(INFO features {flag_text(hw.features)}): rebuild with the FC RTL.")
             ok = False
         else:
-            ok = run_multi(dev, log, hw, model, targets, args.check_layers, csv_path)
+            ok = run_multi(dev, log, hw, model, targets, args.check_layers, csv_path, points=dump_folder(args))
     finally:
         dev.close()
     log.out("")
@@ -1177,7 +1209,9 @@ def main():
 
     ap.add_argument("--timeout", type=float, default=5.0)
     ap.add_argument("--root", help="repo root (contains export/weights.h); default: parent of host/")
-    ap.add_argument("--record", default="rec101_93600")
+    ap.add_argument("--model", choices=("ecg", "ppg"), default="ecg", help="network to run (default ecg)")
+    ap.add_argument("--export", type=Path, help="folder with weights.h and golden/ (default: <root>/export)")
+    ap.add_argument("--record", help="golden segment (default: rec101_93600 for ecg, s07_sitting_128 for ppg)")
     ap.add_argument("--beat", type=int, default=0)
     ap.add_argument("--first-layer", type=int, default=0, choices=[0, 1, 2, 3, FC2],
                     help="load golden output of layer N-1 as input and start at layer N (test one layer alone); "
@@ -1191,6 +1225,9 @@ def main():
                     help="clock in MHz, ONLY used when the FPGA cannot report it or with --dry-run")
     ap.add_argument("-v", "--verbose", action="count", default=0, help="-v: data statistics + one line per packet; -vv: payload bytes")
     ap.add_argument("--log-dir", help="log directory (default: results/hardware_logs)")
+    ap.add_argument("--dump", metavar="DIR",
+                    help="save every layer output read back to DIR/board (one beat, or --beats with --check-layers), "
+                         "then compare with: python -m common.compare DIR board")
     ap.add_argument("--no-log", action="store_true", help="do not write a log file")
     ap.add_argument("--dry-run", metavar="TRACE", help="write the packet sequence to a hex file for a testbench (no board needed)")
     ap.add_argument("--beats", metavar="A:B",
@@ -1203,6 +1240,9 @@ def main():
     if args.root:
         global ROOT
         ROOT = Path(args.root)
+    select_model(args.model, args.export if args.export else ROOT / "export")
+    if args.record is None:
+        args.record = DEFAULT_RECORD[args.model]
     if args.first_layer > args.last_layer:
         ap.error("--first-layer must be <= --last-layer")
 
@@ -1234,7 +1274,7 @@ def main():
         log_path = dump_dir / f"layer{args.first_layer}-{args.last_layer}_{args.record}_beat{args.beat:03d}_{stamp}.log"
     log = Log(log_path, verbose=args.verbose)
 
-    banner(log, "ECG CNN1D ACCELERATOR - LAYER TEST")
+    banner(log, f"{MODEL.upper()} CNN1D ACCELERATOR - LAYER TEST")
     log.out(" Run")
     log.out(f"   {'Date':<13}{datetime.now():%Y-%m-%d %H:%M:%S}")
     log.out(f"   {'Port':<13}{args.port} @ {args.baud} baud")
@@ -1255,8 +1295,9 @@ def main():
         hw, source, notes = query_hw(dev, log, args)
         log.out("")
         hw_report(log, hw, source, notes)
-        ok = LayerRunner(dev, log, hw, dump_dir).run(model, x0, expect, gap, fc, args.last_layer,
-                                                     args.first_layer, args.keep_going)
+        runner = LayerRunner(dev, log, hw, dump_dir)
+        runner.points, runner.sample = dump_folder(args), args.beat
+        ok = runner.run(model, x0, expect, gap, fc, args.last_layer, args.first_layer, args.keep_going)
     finally:
         dev.close()
     log.out("")
