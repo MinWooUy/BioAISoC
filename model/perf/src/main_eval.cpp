@@ -163,10 +163,10 @@ static const AsicCost ASIC_COST = {
 	NOT_MEASURED,   // a0_um2, a1_um2, a2_um2 : khác nhau theo phiên bản RTL, asic_cost() lấy từ RTL_VERSIONS
 	NOT_MEASURED,
 	NOT_MEASURED,
-	4.5,            // e_mac_pj : OpenSTA trên netlist RTL v1 chạy ECG: 5.0 ở 3x3, 4.0 ở 4x4
-	0.044,          // e_ff_pin_pj : như trên, 0.0442 ở 3x3, 0.0444 ở 4x4
+	6.4,            // e_mac_pj : OpenSTA sau layout 4x4, có dây thật (RTL v2, ECG); trước layout là 4.0
+	0.044,          // e_ff_pin_pj : OpenSTA sau tổng hợp (RTL v1, ECG): 0.0442 ở 3x3, 0.0444 ở 4x4
 	0.0423,         // e_ff_idle_pj : OpenSTA, mọi tín hiệu đứng yên; 0.0419 (6x8, 7x7) tới 0.0431 (3x3)
-	NOT_MEASURED,   // e_ck_pj : chờ layout, vì chưa có cây xung nhịp
+	0.092,          // e_ck_pj : flip-flop 0.045 + cây xung nhịp 0.047, sau layout 4x4; mảng khác dùng chung số này
 	152.0,          // logic_leak_nw : 4x4; 3x3 là 120
 };
 
@@ -584,7 +584,7 @@ static void dash_asic(Tbl* t, const Cand* w, const Limits* lim){
 	bool is_total;
 	double e = asic_energy(y, &is_total);
 	double p_mw = e / w->x.latency_ms;
-	const char* how_e = is_total ? "sum of the energy rows" : "lower bound: no clock tree or wires";
+	const char* how_e = is_total ? "sum of the energy rows" : "lower bound: no clock tree";
 	dash_row(t, "Energy", is_total ? "%.1f" : ">= %.1f", e, "uJ/inf", limit_text(l, sizeof l, "aim %g", find_workload()->e_target_uj), "[Y]", how_e);
 	dash_row(t, "Power", is_total ? "%.1f" : ">= %.1f", p_mw, "mW", limit_text(l, sizeof l, "<= %g", lim->pwr_max_mw), "[Y]", "energy / latency, while running");
 }
@@ -940,7 +940,8 @@ static void summary_fpga(const Cand* w, const CostTable* cost){
 static void summary_asic(const Cand* w){
 	printf("    area     : after synthesis at 50 MHz, no clock tree or layout; logic %s\n", rtl->asic_check);
 	printf("    energy   : SRAM macro .lib values; every macro access counted\n");
-	printf("    idle     : OpenSTA with every signal still, within 2 %% on 6 arrays; no clock tree, so a lower bound\n");
+	printf("    logic    : clock tree and wires measured on the 4x4 layout only; other arrays reuse those values\n"
+	       "    idle     : OpenSTA with every signal still, within 2 %% on 6 arrays, plus the clock tree\n");
 	if((uint32_t)w->r * w->c > 49)
 		printf("    WARNING  : more than 49 PEs, logic area is extrapolated\n");
 }

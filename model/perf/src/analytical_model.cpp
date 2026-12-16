@@ -250,10 +250,11 @@ IdleEnergy idle_fpga(const TotalPPA* x, const HwParams* hw, const CostTable* cos
 }
 
 // Năng lượng lúc rảnh trên sky130: rò luôn có; chân xung nhịp của flip-flop và macro chỉ tốn khi xung nhịp còn chạy.
-// Chưa có cây xung nhịp nên e_clk_on_uj là cận dưới
+// Cây xung nhịp chạy y như lúc tính nên phần của nó bằng e_ck_pj - e_ff_pin_pj; chưa có e_ck_pj thì bỏ qua (cận dưới)
 IdleEnergy idle_asic(const TotalPPA* x, const AsicPPA* y, const HwParams* hw, const AsicCost* a, double n_ff, double period_ms){
 	double leak_nw = y->n_macro * a->macro_leak_nw + a->logic_leak_nw;
-	double cycle_pj = n_ff * a->e_ff_idle_pj + y->n_macro * a->e_idle_pj;
+	double tree_pj = has_value(a->e_ck_pj) ? a->e_ck_pj - a->e_ff_pin_pj : 0.0;
+	double cycle_pj = n_ff * (a->e_ff_idle_pj + tree_pj) + y->n_macro * a->e_idle_pj;
 
 	IdleEnergy z;
 	z.idle_ms = max(period_ms - x->latency_ms, 0.0);
