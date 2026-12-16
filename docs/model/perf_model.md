@@ -22,12 +22,13 @@ Mô hình giữ hệ số của ba phiên bản RTL, chọn bằng `--rtl`. Bả
 | Dilation | Có | Không |
 | Đã kiểm | Mô phỏng RTL, build Quartus; **chưa chạy trên board** | Mô phỏng, Quartus, board |
 
-**`v2` (mặc định, đang có trong `rtl/`)** giống `v1`, chỉ khác cách cất dữ liệu trong SRAM:
+**`v2` (mặc định, đang có trong `rtl/`)** khác `v1` ở cách cất dữ liệu trong SRAM và đường đi của bias:
 
 - `v1` chia mỗi bank thành `B` mảnh rộng 1 byte, mỗi mảnh một địa chỉ, nên đọc được `B` byte từ vị trí bất kỳ.
 - `v2` gói 4 byte vào một từ 32 bit và đọc theo hàng `B` byte thẳng hàng. Trên sky130, một macro cho đủ 4 byte thay vì 1.
 - Đổi lại, cửa sổ bắt đầu giữa hàng phải đọc thêm một hàng. Số kênh vào chia hết cho `B` thì không mất gì.
-- Đã kiểm bằng mô phỏng RTL; **chưa chạy trên board**.
+- Bias của conv được nạp vào PE rồi cộng bằng accumulator; `v1` cộng bias lúc xả bằng bộ cộng riêng. Đổi ngày 2026-12-16.
+- Đã kiểm bằng mô phỏng RTL; **chưa chạy trên board**. Bản v2 trước ngày 2026-12-16 đã chạy trên board ở 4×4.
 
 ## 1. Luồng tính
 
@@ -78,16 +79,31 @@ Trên v2, số lần đọc tùy vị trí của ô, vì phải tính cả phầ
 
 ### 3.2. Các ô conv chạy gối nhau (v1, v2)
 
-Ô sau vào mảng PE khi cả ba việc dưới đây đều xong. Khoảng cách giữa hai ô liên tiếp là giá trị lớn nhất:
+Ô sau vào mảng PE khi cả ba việc dưới đây đều xong. Khoảng cách giữa hai ô liên tiếp là giá trị lớn nhất.
+
+Hai ràng buộc đầu giống nhau ở v1 và v2:
 
 | Ràng buộc | Chu kỳ tính từ lúc ô trước vào mảng |
 |---|---|
 | Nạp xong dữ liệu của ô sau | `load` |
 | Feeder phát xong ô trước | `K + 1` |
-| Xả, hậu xử lý, ghi của ô trước kịp xong | `max(R + 2C, R + C + 4, R_ghi * C + 4) + (số hàng, số cột mà ô sau thiếu so với ô trước)` |
 
-- `R_ghi` là `R / 2` nếu lớp có pool, ngược lại là `R`.
-- Ô conv không có `launch`, `preload`, `handshake`: bias được cộng lúc xả.
+Ràng buộc thứ ba khác nhau:
+
+- **v1**: xả, hậu xử lý, ghi của ô trước kịp xong: `max(R + 2C, R + C + 4, R_ghi * C + 4) + (số hàng, số cột mà ô sau thiếu so với ô trước)`, với `R_ghi` là `R / 2` nếu lớp có pool, ngược lại là `R`.
+- **v2**: bias của ô sau đã nằm trong PE. Kết quả và bias dùng chung chuỗi shadow, nên việc này đi theo từng bước, tính từ lúc ô `i` vào mảng:
+
+| Bước của v2 | Chu kỳ |
+|---|---|
+| Mọi PE đã tráo: accumulator lấy bias của ô `i`, shadow nhận kết quả ô `i - 1` | `R + C + 1` |
+| Lượt dịch bắt đầu: xả ô `i - 1` và nạp bias ô `i + 1`. Phải chờ thêm nếu khối ghi chưa nhận ô `i - 2` | nhận xong 2 chu kỳ |
+| Ô `i + 1` được vào mảng | `max(C - 1, 1)` sau khi lượt dịch bắt đầu |
+| Ô `i - 1` sẵn sàng để ghi | `(C + 1) + (R + 1)` sau khi lượt dịch bắt đầu |
+
+Khối ghi không bận thì ràng buộc thứ ba của v2 bằng `R + 2C`. Hết ô, RTL phát một xung rỗng để đẩy ô cuối ra shadow, nên ô cuối bắt đầu xả sau `max(K + 1, R + 2C) + R + C + 1` chu kỳ.
+Muốn tính v2 trước ngày 2026-12-16 (bias cộng lúc xả): `run_timing --set shared_shift=0`.
+
+- Ô conv không có `launch`, `preload`, `handshake` riêng.
 - Chu kỳ của lớp tính đến khi ô cuối ghi xong. Khối ghi phục vụ từng ô một, theo đúng thứ tự phát.
 
 Khi `K` đủ lớn thì `K + 1` quyết định, mảng PE gần như luôn bận. `run_perf` in `Load share` là phần thời gian mảng PE đứng chờ dữ liệu.
@@ -131,16 +147,22 @@ Mọi số dưới đây là **số đo**; mô hình lệch **0 chu kỳ** ở t
 - Hằng số `7` của conv lấy từ mô phỏng 6×5; các mảng khác và các lớp ngẫu nhiên là phép kiểm độc lập.
 - Số chu kỳ trên board của v1 chưa có.
 
-**RTL v2**, cùng cách đo. Chỉ `conv0` của ECG (K = 7, không chia hết cho `B`) khác v1:
+**RTL v2**, cùng cách đo:
 
 | Mạng | | 3×3 | 4×4 | 6×5 | 6×8 | 7×7 | 8×8 |
 |---|---|---:|---:|---:|---:|---:|---:|
-| ECG | conv0 | 14 492 | 5 868 | 4 899 | 3 488 | 4 903 | 3 372 |
-| ECG | Tổng | 257 204 | 114 939 | 63 059 | 40 727 | 47 106 | 32 591 |
-| ECG | Chậm hơn v1 | 0.56 % | 0.63 % | 0.01 % | 0.01 % | 0.01 % | 0.02 % |
-| PPG v1 | Tổng | 200 797 | 85 623 | 50 039 | 32 241 | 36 027 | 24 095 |
+| ECG | conv0 | 14 318 | 5 871 | 4 076 | 3 144 | 3 910 | 3 120 |
+| ECG | conv1 | 80 345 | 31 140 | 17 179 | 10 528 | 12 341 | 8 116 |
+| ECG | conv2 | 96 260 | 37 792 | 19 166 | 12 528 | 14 810 | 10 068 |
+| ECG | conv3 | 63 866 | 38 240 | 20 267 | 12 928 | 13 726 | 9 780 |
+| ECG | Tổng | 257 039 | 114 944 | 62 246 | 40 383 | 46 146 | 32 349 |
+| ECG | So với v1 | +0.50 % | +0.63 % | −1.28 % | −0.83 % | −2.03 % | −0.72 % |
+| PPG v1 | Tổng | 200 807 | 85 619 | 50 067 | 32 249 | 36 066 | 24 095 |
 
-PPG v1 bằng hệt v1 ở mọi lớp. Thêm 2 000 lớp conv ngẫu nhiên, hơn nửa có dilation: lệch 0 ở mọi lớp. Lớp có số kênh vào không chia hết cho `B` thì trung bình chậm hơn v1 vài phần trăm, có lớp tới 66 %.
+- FC1, FC2 bằng hệt v1.
+- `conv0` nhanh hơn ở mảng lớn vì v2 không còn chờ theo số hàng ghi `R_ghi * C`; riêng 3×3 và 4×4 chậm hơn v1 vì K = 7 không chia hết cho `B`, phải đọc thêm hàng SRAM.
+- 756 lớp conv ngẫu nhiên (dilation, pool, GAP, hàng đệm bất kỳ) trên 11 cỡ mảng từ 2×5 tới 10×12: lệch 0 ở mọi lớp. 240 lớp đầu dùng để chốt hằng số, 516 lớp sau là phép kiểm độc lập.
+- Lớp có số kênh vào không chia hết cho `B` phải đọc SRAM nhiều hơn v1, nên có thể chậm hơn.
 
 ### 4.2. RTL v0, mạng ECG
 
@@ -205,6 +227,7 @@ Quartus 18.1 Lite, 10M50, ràng buộc 50 MHz. RTL v2 và v1 có 6 bản build, 
 | v0 | 7×7 | 37 407 | 15 697 | 63 | **49.80** | 213.72 | 148.14 |
 
 `B` là số byte đọc mỗi chu kỳ (v0: 1).
+Các dòng v2 là bản build trước khi đổi đường bias (2026-12-16). Bản hiện tại mới build ở 4×4: 23 303 LE, 11 202 flip-flop, 52 M9K, Fmax 52.74 MHz; LE ít hơn 0.7 %, nhỏ hơn sai số của công thức nên hệ số chưa fit lại.
 
 | Đại lượng | v2 | Lệch | v1 | Lệch | v0 | Lệch |
 |---|---|---|---|---|---|---|
@@ -235,6 +258,7 @@ Lưu ý:
 
 - Đọc: `Σ số ô * (B * (ru * n_if + cu * n_w) + 4 * cu)`. Tính cả byte thừa ở cuối cửa sổ, vì SRAM vẫn đọc đủ độ rộng. Với v0 là `K * (ru + cu) + 4 * cu`.
 - Đọc của v2: đếm số từ 4 byte có byte cần dùng, nhân 4. Từ nào trong hàng không cần thì RTL không mở.
+- Bias của v2: mỗi lượt dịch đọc đủ `C` cột, nên một lớp conv đọc `C * (số ô + 2)` từ, thay cho `Σ cu`. Khớp bộ đếm trong mô phỏng ở cả 6 lớp ECG, mảng 6×5.
 - Ghi: `Σ số ô * n_out` (trừ GAP), cộng hàng đệm, phần gói GAP của FC1, đầu ra INT32 và argmax.
 
 RTL v1 khớp từng byte với bộ đếm trong mô phỏng ở cả 6 lớp: ECG ở 3×3 và 6×5, `ppg_v1` ở 6×5. Ví dụ 6×5: conv1 của ECG đọc 181 440 byte.
@@ -256,7 +280,7 @@ Ví dụ v0 ở 7×7: conv1 đọc 152 640, conv2 182 400, conv3 174 208 byte. K
 - `IFMAP%`, `WGT%`, `FIFO%` là sức chứa: vùng lớn hơn trong vùng vào và vùng ra so với một bank ifmap; trọng số so với một bank trọng số; một cửa sổ so với FIFO.
 - `IFMAP rd%`, `WGT rd%` là thời gian bận của cổng đọc: số lần đọc chia số chu kỳ của lớp. Gần 100 % nghĩa là băng thông SRAM sắp thành điểm nghẽn.
 
-Ví dụ ECG ở 6×8: bank ifmap dùng nhiều nhất 73.4 %, bank trọng số 75.0 %, FIFO 9.4 %. Cổng đọc ifmap bận 62.2 % thời gian, cổng đọc trọng số 85.1 %.
+Ví dụ ECG ở 6×8: bank ifmap dùng nhiều nhất 73.4 %, bank trọng số 75.0 %, FIFO 9.4 %. Cổng đọc ifmap bận 64.0 % thời gian, cổng đọc trọng số 87.6 %.
 
 ### 5.5. ASIC sky130 `[Y]` (`--tech sky130`)
 

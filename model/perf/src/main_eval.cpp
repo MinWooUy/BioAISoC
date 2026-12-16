@@ -76,8 +76,9 @@ typedef struct{
 } RtlVersion;
 
 static const RtlVersion RTL_VERSIONS[] = {
-	// RTL v2: v1 + gói 4 byte vào một từ SRAM, đọc theo hàng thẳng. Chưa nạp board.
-	// Build Quartus 2026-12-14, chưa có công suất theo hoạt động
+	// RTL v2: v1 + gói 4 byte vào một từ SRAM, đọc theo hàng thẳng; bias conv qua accumulator (2026-12-16, bản này chưa nạp board).
+	// Hệ số LE, công suất, diện tích lấy từ các build 2026-12-14, trước khi đổi đường bias; 4x4 build lại ra 23 303 LE.
+	// Chưa có công suất theo hoạt động
 	{"v2", "3x3, 4x3, 4x4, 6x5, 6x8, 7x7", "1.1", "3.0", {
 		PROFILE_RTL_V2,
 		12379.4, 493.81, 744.82,

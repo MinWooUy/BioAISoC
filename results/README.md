@@ -21,6 +21,15 @@ Phép so dùng đầu ra cuối: logit và nhãn với ECG, số INT32 với PPG
 
 Bản build đã nạp (Quartus 18.1 Lite, 10M50DAF484C7G): 23 473 LE (47 %), 52 M9K, Fmax 54.88 MHz ở 85 °C, slack 1.78 ns.
 
+**RTL hiện tại khác bản đã nạp.** Từ commit `0f012c0` (16/12/2026), bias của conv được cộng bằng accumulator của PE thay vì lúc xả. Bản này mới qua mô phỏng và build:
+
+| 4×4, 50 MHz | Bản đã nạp | RTL hiện tại |
+|---|---:|---:|
+| Chu kỳ mỗi mẫu, ECG | 114 939 | 114 944 |
+| Chu kỳ mỗi mẫu, PPG | 85 623 | 85 619 |
+| LE | 23 473 | 23 303 |
+| Fmax 85 °C (MHz) | 54.88 | 52.74 |
+
 Chạy lại, cần bộ trọng số trong `ml/export/` (không nằm trong git):
 
 ```bash
@@ -40,5 +49,5 @@ python host/ecg_layer_host.py COM4 --baud 1500000 --model ppg --export ml/export
 
 ## Chưa có
 
-- Chưa chạy board: các cỡ mảng khác 4×4.
+- Chưa chạy board: RTL từ commit `0f012c0`; các cỡ mảng khác 4×4.
 - Chưa đo công suất trên board. Công suất ước lượng, build các cỡ mảng khác và số chu kỳ theo mô hình: [docs/model/perf_model.md](../docs/model/perf_model.md).

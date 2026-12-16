@@ -72,6 +72,7 @@ Lớp nào đó sai so với golden hoặc RTL: làm theo [common/README.md](../
 | 2026-12-14 | Hiệu chỉnh mô hình theo RTL v2 (`--rtl v2`, mặc định); thêm năng lượng logic sky130 | Chu kỳ lệch 0 ở 6 mảng và 2 000 lớp ngẫu nhiên; số lần đọc SRAM khớp bộ đếm RTL; LE lệch ≤ 1,1 %, M9K khớp ở 6 mảng |
 | 2026-12-14 | Thêm năng lượng lúc rảnh giữa hai lần suy luận (`--period`) | sky130 4×4, ECG: ≥ 11,4 mJ mỗi nhịp nếu xung nhịp vẫn chạy, 0,8 µJ nếu dừng; mảng được chọn không đổi |
 | 2026-12-15 | sky130: thêm cây xung nhịp và dây nối, đo từ layout 4×4 | ECG, v2 4×4: 136,5 → 176,0 µJ mỗi nhịp lúc tính; lúc rảnh 11,4 → 24,1 mJ nếu xung nhịp vẫn chạy. Số FPGA và mảng được chọn không đổi |
+| 2026-12-16 | RTL v2 đổi đường bias của conv (cộng bằng accumulator): mô hình chu kỳ theo lịch phát ô mới | Chu kỳ lệch 0 ở ECG, PPG trên 6 mảng và 756 lớp ngẫu nhiên; mảng được chọn không đổi. Hệ số LE, công suất, diện tích vẫn từ build trước đó |
 
 ## Lỗi đã gặp, nên nhớ
 
@@ -83,7 +84,7 @@ Lớp nào đó sai so với golden hoặc RTL: làm theo [common/README.md](../
 
 ## Việc còn lại
 
-- RTL v2 (bản trong `rtl/`): chạy trên board.
+- RTL v2 hiện tại (từ commit `0f012c0`): chạy trên board; build lại các cỡ mảng ngoài 4×4 để fit lại hệ số LE, công suất, diện tích.
 - Công suất: đo lại theo hoạt động trên bản build hiện tại; đo trên board.
 - sky130: năng lượng cây xung nhịp và dây nối mới đo ở layout 4×4, cần thêm một cỡ mảng để biết có dùng chung được không.
 - Gom cấu hình mẫu vào `hw_presets.h` (đang trống).
