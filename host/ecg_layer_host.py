@@ -1000,8 +1000,8 @@ def report_classes(log, conf, n_label_vs_gold, done):
     if n_lab:
         log.out(f"   {'Model':<14}{acc}/{n_lab} = {100.0 * acc / n_lab:.1f}% labels correct vs the TRUE label, "
                 f"macro-F1 {mf1:.3f}")
-    log.out(f"   {'':<14}(model property, not a hardware result: the golden segments are DS1 records the final")
-    log.out(f"   {'':<14} model was trained on, so this is NOT a generalization score; see DS2: macro-F1 0.603)")
+    log.out(f"   {'':<14}(model property, not a hardware result: the golden segments are a small sample and may")
+    log.out(f"   {'':<14} include training records, so quote the full DS2 test score of this export instead)")
     log.out("")
     log.out(f"   Confusion (rows true, columns FPGA):   {'   '.join(CLASSES)}    recall   F1")
     for c in range(4):

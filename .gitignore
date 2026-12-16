@@ -45,3 +45,6 @@ ml/export/*/
 results/**/*.pt
 results/**/*.npz
 results/**/*.ckpt
+
+# Result
+results/hardware_logs/

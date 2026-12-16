@@ -262,60 +262,71 @@ Ví dụ ECG ở 6×8: bank ifmap dùng nhiều nhất 73.4 %, bank trọng số
 
 Số chu kỳ và lưu lượng giữ nguyên. Diện tích và năng lượng tính lại:
 
-$$A = a_0 + a_1\, RC + a_2\, (R + C) + N_{macro} \cdot 117\,647 \quad (\mu m^2)$$
+$$A = a_0 + a_1\, RC + a_2\, (R + C) + N_{4KB} \cdot 117\,647 + N_{FIFO} \cdot 190\,712.6 \quad (\mu m^2)$$
 
-| RTL | $a_0$ | $a_1$ | $a_2$ | Số macro SRAM 4 KB |
-|---|---:|---:|---:|---|
-| v2 | 190 635 | 9 671.2 | 5 517.4 | `11 + (R + C)` khi `B` = 4, `13 + 2 (R + C)` khi `B` = 8 |
-| v1 | 187 454 | 9 676.5 | 5 863.2 | `4B + 1 + (R + C) * B / 4`, với `B` = 4 hoặc 8 |
-| v0 | 170 232 | 9 335.2 | 5 068.6 | `11 + ⌈R / 4⌉ + ⌈C / 4⌉` |
+| RTL | $a_0$ | $a_1$ | $a_2$ | Macro 4 KB một cổng | Macro 1 KB hai cổng (FIFO) |
+|---|---:|---:|---:|---|---|
+| v2 | 190 635 | 9 671.2 | 5 517.4 | 11 khi `B` = 4, 13 khi `B` = 8 | `(R + C) * B / 4` |
+| v1 | 187 454 | 9 676.5 | 5 863.2 | `4B + 1`, với `B` = 4 hoặc 8 | `(R + C) * B / 4` |
+| v0 | 170 232 | 9 335.2 | 5 068.6 | `11 + ⌈R / 4⌉ + ⌈C / 4⌉`, gồm cả FIFO | 0 |
 
-| RTL | Mảng | Logic đo (mm²) | Công thức lệch | Số macro | SRAM (mm²) | Tổng theo công thức (mm²) | Flip-flop |
+| RTL | Mảng | Logic đo (mm²) | Công thức lệch | Số macro (4 KB + FIFO) | SRAM (mm²) | Tổng theo công thức (mm²) | Flip-flop |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **v2** | 3×3 | 0.310 | +0.21 % | 17 | 2.000 | 2.311 | 5 276 |
-| **v2** | 4×4 | 0.390 | −0.22 % | 19 | 2.235 | 2.625 | 6 605 |
-| **v2** | 6×5 | 0.546 | −0.77 % | 35 | 4.118 | 4.659 | 9 232 |
-| **v2** | 7×7 | 0.740 | +0.18 % | 41 | 4.824 | 5.565 | 12 665 |
-| **v2** | 8×4 | 0.563 | +0.59 % | 37 | 4.353 | 4.919 | 9 658 |
-| **v2** | 6×8 | 0.735 | −0.43 % (kiểm, không dùng để khớp) | 41 | 4.824 | 5.556 | 12 571 |
-| v1 | 3×3 | 0.309 | +0.10 % | 23 | 2.706 | 3.016 | 5 277 |
-| v1 | 4×4 | 0.389 | +0.03 % | 25 | 2.941 | 3.330 | 6 600 |
-| v1 | 6×5 | 0.547 | −0.89 % | 55 | 6.471 | 7.013 | 9 227 |
-| v1 | 7×7 | 0.742 | +0.24 % | 61 | 7.176 | 7.920 | 12 648 |
-| v1 | 8×4 | 0.565 | +0.51 % | 57 | 6.706 | 7.273 | 9 649 |
-| v1 | 6×8 | 0.736 | −0.28 % (kiểm, không dùng để khớp) | 61 | 7.176 | 7.910 | 12 554 |
+| **v2** | 3×3 | 0.310 | +0.21 % | 11 + 6 | 2.438 | 2.749 | 5 276 |
+| **v2** | 4×4 | 0.390 | −0.22 % | 11 + 8 | 2.820 | 3.209 | 6 605 |
+| **v2** | 6×5 | 0.546 | −0.77 % | 13 + 22 | 5.725 | 6.267 | 9 232 |
+| **v2** | 7×7 | 0.740 | +0.18 % | 13 + 28 | 6.869 | 7.611 | 12 665 |
+| **v2** | 8×4 | 0.563 | +0.59 % | 13 + 24 | 6.107 | 6.673 | 9 658 |
+| **v2** | 6×8 | 0.735 | −0.43 % (kiểm, không dùng để khớp) | 13 + 28 | 6.869 | 7.601 | 12 571 |
+| v1 | 3×3 | 0.309 | +0.10 % | 17 + 6 | 3.144 | 3.454 | 5 277 |
+| v1 | 4×4 | 0.389 | +0.03 % | 17 + 8 | 3.526 | 3.915 | 6 600 |
+| v1 | 6×5 | 0.547 | −0.89 % | 33 + 22 | 8.078 | 8.620 | 9 227 |
+| v1 | 7×7 | 0.742 | +0.24 % | 33 + 28 | 9.222 | 9.966 | 12 648 |
+| v1 | 8×4 | 0.565 | +0.51 % | 33 + 24 | 8.459 | 9.027 | 9 649 |
+| v1 | 6×8 | 0.736 | −0.28 % (kiểm, không dùng để khớp) | 33 + 28 | 9.222 | 9.956 | 12 554 |
 | v0 | 3×3 | 0.285 | fit | 13 | 1.529 | 1.814 | 4 818 |
 | v0 | 6×5 | 0.506 | fit | 15 | 1.765 | 2.271 | 8 614 |
 | v0 | 7×7 | 0.699 | fit | 15 | 1.765 | 2.463 | 11 986 |
 | v0 | 6×8 | 0.692 | −0.41 % | 15 | 1.765 | 2.454 | 11 862 |
 | v0 | 8×4 | 0.523 | +1.23 % | 14 | 1.647 | 2.177 | 9 057 |
 
-**SRAM của v1 lớn vì cách chia bank, không phải vì cần nhiều chỗ chứa hơn.** Mỗi bank ifmap và trọng số chia thành `B` mảnh rộng 1 byte, mỗi mảnh có địa chỉ riêng để đọc được từ vị trí bất kỳ. Mỗi mảnh vì thế chiếm trọn một macro 4 KB, dù chỉ chứa 512 B tới 4 KB. Mỗi lane FIFO rộng `B` byte cũng cần `B / 4` macro riêng.
+**SRAM của v1 lớn vì cách chia bank, không phải vì cần nhiều chỗ chứa hơn.** Mỗi bank ifmap và trọng số chia thành `B` mảnh rộng 1 byte, mỗi mảnh có địa chỉ riêng để đọc được từ vị trí bất kỳ. Mỗi mảnh vì thế chiếm trọn một macro 4 KB, dù chỉ chứa 512 B tới 4 KB. Mỗi lane FIFO rộng `B` byte cũng cần `B / 4` macro riêng, loại hai cổng.
 
 **v2 bỏ cách chia đó**: mỗi macro chứa 4 byte liền nhau, nên ifmap và trọng số chỉ cần 10 macro (`B` = 4) hoặc 12 macro (`B` = 8) thay vì 16 và 32. Phần còn lại là FIFO.
 
 | Hệ số năng lượng | Giá trị |
 |---|---|
 | Đọc, ghi, chờ một macro 4 KB (`CF_SRAM_1024x32`) | 155.13 pJ, 139.90 pJ, 0.347 pJ mỗi chu kỳ |
-| Một flip-flop, chưa gồm cây xung nhịp | 0.044 pJ mỗi chu kỳ |
-| Mạch tổ hợp, chia đều cho số MAC | 4.5 pJ mỗi MAC |
+| Một flip-flop, đã gồm phần của nó trong cây xung nhịp | 0.092 pJ mỗi chu kỳ |
+| Mạch tổ hợp, đã có dây nối, chia đều cho số MAC | 6.4 pJ mỗi MAC |
 | Rò của logic | 152 nW |
-| Một flip-flop lúc rảnh, xung nhịp vẫn chạy (mục 5.6) | 0.0423 pJ mỗi chu kỳ |
-| Cây xung nhịp, dây nối | `chua do`, chờ layout |
+| Một flip-flop lúc rảnh, xung nhịp vẫn chạy (mục 5.6) | 0.0423 pJ, cộng 0.048 pJ của cây, mỗi chu kỳ |
 
-Ba dòng về logic đo bằng OpenSTA trên netlist RTL v1 chạy mạng ECG. Flip-flop: 0.0442 pJ ở 3×3, 0.0444 pJ ở 4×4. Mạch tổ hợp: 5.0 và 4.0 pJ mỗi MAC, nên số 4.5 có thể lệch 12 %; phần này chỉ chiếm 3–5 % tổng.
+Hai dòng đầu của phần logic đo **sau layout** ở 4×4, RTL v2, chạy 5 lớp đầu của ECG, có dây thật:
 
-| ECG, µJ mỗi nhịp | SRAM | FIFO | Chờ | Flip-flop | Mạch tổ hợp | Tổng tối thiểu |
+| pJ | Sau tổng hợp | Sau layout |
+|---|---:|---:|
+| Flip-flop, mỗi chu kỳ | 0.0445 | 0.0449 |
+| Cây xung nhịp, chia cho số flip-flop, mỗi chu kỳ | chưa có | 0.0470 |
+| Mạch tổ hợp, mỗi MAC | 4.0 | 6.4 |
+
+- Mạch tổ hợp tăng 1.6 lần vì có thêm dây nối, buffer và cell trễ.
+- **Mới đo ở một cỡ mảng và một mạng.** Các mảng khác dùng chung hai số này.
+- Trước layout, số pJ mỗi MAC thay đổi 4.0 tới 5.0 giữa ECG với PPG và giữa 3×3 với 4×4, nên số 6.4 có thể lệch khoảng 25 %; phần này chỉ chiếm khoảng 6 % tổng.
+- Tính riêng từng lớp thì lệch nhiều hơn, vì mạch tổ hợp phụ thuộc dữ liệu có bao nhiêu số 0.
+
+| ECG, µJ mỗi nhịp | SRAM | FIFO | Chờ | Flip-flop và cây xung nhịp | Mạch tổ hợp | Tổng |
 |---|---:|---:|---:|---:|---:|---:|
-| v1, 4×4 | 129.7 | 60.7 | 0.6 | 33.2 | 7.2 | 231.3 |
-| **v2, 4×4** | 34.2 | 61.1 | 0.5 | 33.4 | 7.2 | **136.5** |
+| v1, 4×4 | 129.7 | 60.7 | 0.6 | 69.4 | 10.3 | 270.6 |
+| **v2, 4×4** | 34.2 | 61.1 | 0.5 | 69.8 | 10.3 | **176.0** |
 
-- "Tối thiểu" vì chưa có cây xung nhịp và dây nối.
-- v2 đọc ifmap và trọng số ít hơn 4 lần. Phần lớn nhất còn lại là FIFO.
+- v2 đọc ifmap và trọng số ít hơn 4 lần. Hai phần lớn nhất còn lại là xung nhịp (flip-flop và cây) và FIFO.
 - FIFO của v1, v2 tốn ít hơn v0 vì mỗi từ chỉ đọc một lần rồi tách ra từng byte.
 - Giả định của v0: 4 FIFO dùng chung một macro, RTL chưa làm vậy.
-- Giả định của cả ba: macro chỉ có một cổng, trong khi FIFO của RTL có thể đọc và ghi cùng một chu kỳ. Làm thật phải có macro hai cổng hoặc mạch phân xử.
-- Tổng hợp bằng `scripts/synth_sky130.sh`, góc tt 25 °C 1.8 V, 50 MHz. Chưa có dây nối, cây xung nhịp và chân chip.
+- **FIFO của v1, v2 phải là macro hai cổng**: khoảng 25 % lần đọc FIFO trùng chu kỳ với một lần ghi (ECG, 3×3). Ifmap, trọng số và bias không trùng lần nào, nên dùng macro một cổng.
+- Macro hai cổng là `sky130_sram_1kbyte_1rw1r_32x256_8` của OpenRAM, 1 KB. Diện tích tính theo macro này, nhưng **năng lượng FIFO vẫn dùng số của `CF_SRAM_1024x32`**, vì `.lib` của OpenRAM chỉ là số giải tích. FIFO chiếm khoảng 35 % tổng của v2 nên tổng này chưa chắc chắn.
+- FIFO của v0 vẫn giả định dùng macro một cổng.
+- Tổng hợp bằng `scripts/synth_sky130.sh`, góc tt 25 °C 1.8 V, 50 MHz. Diện tích chưa gồm buffer, cây xung nhịp và chân chip; layout 4×4 cộng cell ra 3.340 mm², khuôn 5.15 mm².
 
 ### 5.6. Năng lượng lúc rảnh
 
@@ -324,20 +335,20 @@ Chip tính xong một nhịp rồi chờ nhịp kế. Thời gian chờ là `chu
 | | Xung nhịp vẫn chạy (RTL hiện tại) | Xung nhịp dừng hẳn |
 |---|---|---|
 | FPGA, mW ở 50 MHz | `99.6 + 24.3 + 0.72 * PE + 3.61 * B` | `99.6` (tĩnh và I/O) |
-| sky130, mỗi chu kỳ | `số flip-flop * 0.0423 pJ + số macro * 0.347 pJ`, cộng rò | rò: 152 nW của logic, 41.6 nW mỗi macro |
+| sky130, mỗi chu kỳ | `số flip-flop * (0.0423 + 0.048) pJ + số macro * 0.347 pJ`, cộng rò | rò: 152 nW của logic, 41.6 nW mỗi macro |
 
 Kết quả của v2 ở 4×4, 50 MHz:
 
 | | Lúc tính | Lúc rảnh, xung nhịp chạy | Lúc rảnh, xung nhịp dừng | Công suất trung bình: chạy / dừng |
 |---|---:|---:|---:|---:|
-| ECG, sky130 | ≥ 136.5 µJ | ≥ 11 408 µJ | 0.8 µJ | ≥ 14.4 / ≥ 0.17 mW |
-| PPG, sky130 | ≥ 101.9 µJ | ≥ 28 577 µJ | 1.9 µJ | ≥ 14.3 / ≥ 0.05 mW |
+| ECG, sky130 | 176.0 µJ | 24 053 µJ | 0.8 µJ | 30.3 / 0.22 mW |
+| PPG, sky130 | 131.4 µJ | 60 254 µJ | 1.9 µJ | 30.2 / 0.07 mW |
 | ECG, FPGA | 547 µJ | 119 504 µJ | 79 419 µJ | 150 / 100 mW |
 
 - **Trên sky130, gần như toàn bộ năng lượng mất ở lúc rảnh**, và dừng xung nhịp thì mất đi gần hết. Trên FPGA chỉ bớt được khoảng một phần ba, vì phần tĩnh của MAX 10 không tắt được.
 - Nếu xung nhịp vẫn chạy thì mảng lớn tốn nhiều hơn dù tính nhanh hơn, vì có nhiều flip-flop hơn.
 - "Xung nhịp dừng hẳn" là trường hợp tốt nhất: chưa tính mạch đánh thức và phần phải luôn bật để nhận tín hiệu.
-- sky130: OpenSTA trên netlist của 6 mảng, mọi tín hiệu đứng yên: 0.0419 tới 0.0431 pJ mỗi flip-flop. Chưa có cây xung nhịp nên là cận dưới.
+- sky130: OpenSTA trên netlist của 6 mảng, mọi tín hiệu đứng yên: 0.0419 tới 0.0431 pJ mỗi flip-flop. Phần của cây xung nhịp bằng 0.092 − 0.044 pJ, lấy từ layout 4×4.
 - Số flip-flop của mảng chưa tổng hợp: `3 207 + 166 * PE + 94 * (R + C)` với v2, lệch ≤ 0.6 %.
 - FPGA: mô phỏng netlist mức cổng của 6 bản build v2 lúc chip đứng yên, đưa vào Quartus. Phần động đo được 43.4, 48.5, 51.0, 75.2, 87.2, 88.5 mW ở 3×3, 4×3, 4×4, 6×5, 6×8, 7×7; công thức lệch ≤ 4.2 %. v0 và v1 chưa đo.
 - `smart` không dùng các số này, nên mảng được chọn không đổi.
@@ -418,12 +429,12 @@ Kết quả với ECG, 50 MHz, giống nhau ở RTL v1 và v2:
 
 Với các ràng buộc này và `smart`, cả ECG và PPG, cả FPGA và sky130 đều chọn 4×4. Trên sky130, RTL v1 chỉ còn 8 mảng dưới 5 mm², đều có hai cạnh từ 4 trở xuống: mảng lớn hơn phải có ít nhất 45 macro SRAM, riêng SRAM đã 5.3 mm². RTL v2 có 38 mảng đạt, lớn nhất là 6×6.
 
-**Đích năng lượng chưa đạt.** Ở 4×4, RTL v2 tốn ít nhất 136 µJ mỗi nhịp, gấp 9 lần đích, chưa kể cây xung nhịp và dây nối; RTL v1 là 231 µJ. Với 155 pJ một lần đọc macro, 15 µJ chỉ đủ khoảng 97 nghìn lần truy cập. RTL v1 cần 1.25 triệu lần, RTL v2 cần 0.64 triệu: SRAM 0.22 triệu, FIFO 0.41 triệu. Các số này chỉ tính lúc chạy. Nếu không dừng xung nhịp thì lúc rảnh còn tốn thêm ít nhất 11 408 µJ mỗi nhịp (mục 5.6), nên phải xử lý phần đó trước; trong phần lúc chạy thì FIFO tốn nhất.
+**Đích năng lượng chưa đạt.** Ở 4×4, RTL v2 tốn 176 µJ mỗi nhịp, gấp 12 lần đích; RTL v1 là 271 µJ. Với 155 pJ một lần đọc macro, 15 µJ chỉ đủ khoảng 97 nghìn lần truy cập. RTL v1 cần 1.25 triệu lần, RTL v2 cần 0.64 triệu: SRAM 0.22 triệu, FIFO 0.41 triệu. Các số này chỉ tính lúc chạy. Nếu không dừng xung nhịp thì lúc rảnh còn tốn thêm khoảng 24 000 µJ mỗi nhịp (mục 5.6), nên phải xử lý phần đó trước; trong phần lúc chạy thì xung nhịp (70 µJ) và FIFO (61 µJ) tốn nhất.
 
 ## 7. Giới hạn
 
 - RTL v1 và v2 chưa chạy trên board.
 - Độ rộng đọc khác 4, 8, 16 byte (`--bpc`) và FC có `pad_next > 0` chưa được đối chiếu với RTL.
 - Công suất chưa đo trên board.
-- sky130 chưa có năng lượng của cây xung nhịp và dây nối, nên năng lượng, công suất chỉ là cận dưới, kể cả lúc rảnh.
+- sky130: năng lượng cây xung nhịp và dây nối mới đo ở layout 4×4 với mạng ECG; layout này đã qua DRC, LVS nhưng còn 95 dây vi phạm antenna.
 - Các hình `perf_*.png` lấy số từ RTL v0 (`run_timing --rtl v0 --array 7x7 --detail`).

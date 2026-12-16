@@ -1,0 +1,40 @@
+# Mục đích: cho Yosys (memory_libmap) biết hai loại SRAM macro chứa được gì. Dùng bởi scripts/synth_sky130.sh, SRAM=macro.
+#   CF_SRAM_1024x32 (một cổng)                        : ifmap, trọng số, bias
+#   sky130_sram_1kbyte_1rw1r_32x256_8 (một ghi, một đọc): FIFO, gọi với -D FIFO
+# Macro thứ nhất khai hai cổng vì RTL viết như vậy; sram_map.v gộp lại thành một.
+# Gộp được vì hai bank ping-pong và bias không bao giờ vừa đọc vừa ghi. FIFO thì có, nên phải dùng macro hai cổng.
+ifdef FIFO {
+	ram block $__SRAM_256x32_2P_ {
+		abits 8;
+		width 32;
+		byte 8;
+		cost 100;
+		init none;
+		port sr "R" {
+			clock posedge;
+			rden;
+			rdinit none;
+		}
+		port sw "W" {
+			clock posedge;
+			wrtrans all old;
+		}
+	}
+} else {
+	ram block $__SRAM_1024x32_ {
+		abits 10;
+		width 32;
+		byte 8;
+		cost 100;
+		init none;
+		port sr "R" {
+			clock posedge;
+			rden;
+			rdinit none;
+		}
+		port sw "W" {
+			clock posedge;
+			wrtrans all old;
+		}
+	}
+}
