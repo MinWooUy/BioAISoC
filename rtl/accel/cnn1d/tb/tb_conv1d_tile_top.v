@@ -76,7 +76,7 @@ module tb_conv1d_tile_top #(
         .i_wgt_mem_wr_en(i_wgt_mem_wr_en),
         .i_wgt_mem_wr_addr(i_wgt_mem_wr_addr),
         .i_wgt_mem_wr_data(i_wgt_mem_wr_data), .i_wgt_mem_swap(i_wgt_mem_swap),
-        .i_stream(1'b0), .i_pool_en(1'b0), .i_drain_free(1'b1), .o_accept(), .o_drain_start(),
+        .i_stream(1'b0), .i_no_more(1'b1), .i_drain_free(1'b1), .o_load_col_base(), .o_accept(), .o_drain_start(),
         .i_row_base({CFG_W{1'b0}}), .i_col_base({CFG_W{1'b0}}), .o_post_row_base(), .o_post_col_base(),
         .o_post_rows(), .o_post_cols(),
         .i_row_len({CFG_W{1'b0}}), .i_row_skip({ADDR_W{1'b0}}),

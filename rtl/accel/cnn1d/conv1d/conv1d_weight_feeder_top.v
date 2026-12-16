@@ -44,6 +44,7 @@ module conv1d_weight_feeder_top#(
 	
 	// Feed control
 	input wire i_feed_start,
+	input wire i_flush,
 	input wire i_feed_step, // global_feed_step = ifmap_ready & weight_ready
 	
 	output wire o_ready, 
@@ -140,7 +141,7 @@ module conv1d_weight_feeder_top#(
       .i_wr_data(loader_wr_data),
 		
 		// TILE CONFIG
-      .i_start_tile(i_feed_start),
+      .i_start_tile(i_feed_start), .i_flush(i_flush),
       .i_base_addr(i_base_addr),
       .i_k_len(feeder_k_len),
       .i_active_cols(i_active_cols),

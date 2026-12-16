@@ -262,6 +262,7 @@ module tb_conv1d_weight_feeder_top;
         // ---------------------------------------------
 
         .i_feed_start(i_feed_start),
+        .i_flush(1'b0),
 
         .i_feed_step(i_feed_step),
 

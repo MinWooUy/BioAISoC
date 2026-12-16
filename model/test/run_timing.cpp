@@ -39,6 +39,8 @@ static const struct {
 	{"layer_close", &TimingProfile::layer_close, "dong layer (conv)"},
 	{"feed_c",      &TimingProfile::feed_c,      "stream: feeder ranh sau K + feed_c"},
 	{"back_c",      &TimingProfile::back_c,      "stream: phan du cua xa, hau xu ly, ghi"},
+	{"free_c",      &TimingProfile::free_c,      "shared_shift: ghi mot o xong moi xa o ke"},
+	{"first_c",     &TimingProfile::first_c,     "shared_shift: luc nap bias cua o dau"},
 	{"xs_per_col",  &TimingProfile::xs_per_col,  "FC: xs = xs_per_col * cu + xs_c"},
 	{"xs_c",        &TimingProfile::xs_c,        "FC: hang so cua pha xs"},
 	{"fc_close",    &TimingProfile::fc_close,    "ngoai cac o cua layer FC"},
@@ -52,6 +54,7 @@ static bool set_key(TimingProfile* p, const char* kv){
 	if(!eq) return false;
 	size_t n = (size_t)(eq - kv);
 	if(n == 6 && strncmp(kv, "stream", 6) == 0){ p->stream = atoi(eq + 1) != 0; return true; }
+	if(n == 12 && strncmp(kv, "shared_shift", 12) == 0){ p->shared_shift = atoi(eq + 1) != 0; return true; }
 	for(int i = 0; i < N_KEYS; i++){
 		if(strlen(KEYS[i].name) == n && strncmp(kv, KEYS[i].name, n) == 0){
 			p->*(KEYS[i].field) = (uint32_t)strtoul(eq + 1, NULL, 10);
@@ -77,6 +80,9 @@ static void print_keys(const TimingProfile* p, TblFormat fmt){
 	}
 	tbl_row_clear(&r);
 	row_s(&r, 0, "stream"); row_u(&r, 1, p->stream ? 1 : 0); row_s(&r, 2, "1: cac o conv chay goi nhau");
+	tbl_row(&t, &r);
+	tbl_row_clear(&r);
+	row_s(&r, 0, "shared_shift"); row_u(&r, 1, p->shared_shift ? 1 : 0); row_s(&r, 2, "1: nap bias cung luot dich voi xa");
 	tbl_row(&t, &r);
 	tbl_end(&t);
 }
@@ -126,7 +132,7 @@ static const struct{
 	const Ref* refs;
 	int n_refs;
 } RTLS[] = {
-	{"v2", "PROFILE_RTL_V2 (nhu v1, SRAM goi 4 byte mot tu)", PROFILE_RTL_V2, REFS_V2, sizeof(REFS_V2) / sizeof(REFS_V2[0])},
+	{"v2", "PROFILE_RTL_V2 (SRAM goi 4 byte, bias qua accumulator)", PROFILE_RTL_V2, REFS_V2, sizeof(REFS_V2) / sizeof(REFS_V2[0])},
 	{"v1", "PROFILE_RTL_V1 (doc rong, conv chay goi nhau)",   PROFILE_RTL_V1, REFS_V1, sizeof(REFS_V1) / sizeof(REFS_V1[0])},
 	{"v0", "PROFILE_RTL_V0 (da chay tren board)",             PROFILE_RTL_V0, REFS_V0, sizeof(REFS_V0) / sizeof(REFS_V0[0])},
 };

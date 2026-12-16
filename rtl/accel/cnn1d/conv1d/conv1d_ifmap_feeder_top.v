@@ -33,6 +33,7 @@ module conv1d_ifmap_feeder_top #(
 	
 	// Feed control
 	input wire i_feed_start,
+	input wire i_flush,
 	input wire i_feed_step,
 	
 	output wire o_ready,
@@ -116,7 +117,7 @@ module conv1d_ifmap_feeder_top #(
 		.i_wr_data(loader_wr_data),
 		
 		// Tile / feed control
-		.i_start_tile(i_feed_start),
+		.i_start_tile(i_feed_start), .i_flush(i_flush),
 		.i_base_addr(i_base_addr), .i_window_step(i_window_step),
 		.i_k_len(feeder_k_len),
 		.i_row_len(i_row_len), .i_row_skip(i_row_skip),

@@ -35,8 +35,9 @@
 //  v
 //S_COMPUTE
 //  |
-//  | i_sa_tile_done = 1 và i_drain_free = 1
 //  | o_drain_start  = 1 pulse: PSM tự xả
+//  |   i_stream = 0: khi i_sa_tile_done = 1 và i_drain_free = 1
+//  |   i_stream = 1: khi i_pass_out = 1, bộ phát tile trong conv1d_tile_top quyết định lúc dịch
 //  |
 //  +--> i_stream = 1 và còn tile (i_more): ở lại S_COMPUTE
 //  |
@@ -69,6 +70,7 @@ module cnn_control_fsm (
 	input wire i_issue,		// xung: cho tile kế tiếp vào mảng
 	input wire i_more,		// sau tile đang tính vẫn còn tile trong mảng hoặc đang chờ
 	input wire i_drain_free,	// PSM và phần sau nó đã rảnh, được xả tile mới
+	input wire i_pass_out,		// i_stream = 1: lượt dịch bắt đầu ở chu kỳ này có tile để xả
 	output wire o_drain_start,	// PSM bắt đầu xả tile vừa tính xong
 	
 	// Feeder
@@ -98,7 +100,7 @@ module cnn_control_fsm (
 	assign state_dbg = state;
 	
 	reg done_wait;	// tile đã tính xong nhưng phần sau chưa rảnh
-	assign o_drain_start = (state == S_COMPUTE) && (i_sa_tile_done || done_wait) && i_drain_free;
+	assign o_drain_start = (state == S_COMPUTE) && (i_stream ? i_pass_out : ((i_sa_tile_done || done_wait) && i_drain_free));
 	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
@@ -163,7 +165,7 @@ module cnn_control_fsm (
 					if(o_drain_start) begin
 						done_wait <= 1'b0;
 						if(!(i_stream && i_more)) state <= S_DRAIN;
-					end else if(i_sa_tile_done) begin
+					end else if(i_sa_tile_done && !i_stream) begin
 						done_wait <= 1'b1;
 					end
 				end

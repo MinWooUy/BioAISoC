@@ -158,7 +158,7 @@ module conv1d_layer_top #(
 
 	// Tile dang o phan sau mang PE (xa -> hau xu ly -> cho ghi). Phan sau giu duoc mot tile.
 	wire tile_drain, writer_start;
-	wire [CFG_W-1:0] post_row_base, post_col_base;
+	wire [CFG_W-1:0] post_row_base, post_col_base, load_col_base;
 	wire [ROW_W-1:0] post_rows;
 	wire [COL_W-1:0] post_cols;
 	reg post_full;
@@ -214,9 +214,9 @@ module conv1d_layer_top #(
 	wire tile_bias_rd_en;
 	wire [COL_W-1:0] tile_bias_rd_idx;
 
-	// Cong doc bias dung chung: PSM (conv: luc xa; FC: preload dau tile) va buoc row_combine (sau tile)
-	// khong trung nhau. Conv doc bias / shift cua tile dang xa, FC cua tile dang chay.
-	wire [CFG_W-1:0] bias_col_base = stream ? post_col_base : ctrl_col_base;
+	// Cong doc bias dung chung: PSM (nap bias vao PE) va buoc row_combine (sau tile) khong trung nhau.
+	// Conv nap bias cua tile dang o khau nap (trong luc xa tile cu), FC nap bias cua tile dang chay.
+	wire [CFG_W-1:0] bias_col_base = stream ? load_col_base : ctrl_col_base;
 	wire xs_rd_en;
 	wire [CFG_W-1:0] xs_ch;
 	wire bias_rd_en_any = tile_bias_rd_en | xs_rd_en;
@@ -297,7 +297,8 @@ module conv1d_layer_top #(
 		.i_active_rows(ctrl_rows), .i_active_cols(ctrl_cols),
 		.i_ifmap_base_addr(ctrl_x_base), .i_wgt_base_addr(ctrl_w_base),
 
-		.i_stream(stream), .i_pool_en(pool_q), .i_drain_free(!post_full),
+		.i_stream(stream), .i_drain_free(!post_full), .i_no_more(ctrl_done),
+		.o_load_col_base(load_col_base),
 		.o_accept(tile_accept), .o_drain_start(tile_drain),
 		.i_row_base(ctrl_row_base), .i_col_base(ctrl_col_base),
 		.o_post_row_base(post_row_base), .o_post_col_base(post_col_base),

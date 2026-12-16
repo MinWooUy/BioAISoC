@@ -65,7 +65,7 @@ module tb_conv1d_tile_corner_unit #(
 	parameter N_RANDOM     = 20,
 	parameter SEED         = 1,
 	parameter PRELOAD_BIAS = 0,
-	parameter STREAM       = 0, // 1: chế độ chạy liên tiếp (conv), bias cộng lúc xả thay vì nạp trước
+	parameter STREAM       = 0, // 1: chế độ chạy liên tiếp (conv), bias nạp trong lượt dịch dùng chung với xả
 	parameter DRAIN_BP     = 0, // 1: i_drain_ready bật tắt ngẫu nhiên
 	parameter ARRAY_ROWS   = 3,
 	parameter ARRAY_COLS   = 3
@@ -122,8 +122,7 @@ module tb_conv1d_tile_corner_unit #(
 	always @(posedge i_clk) begin
 		if (o_drain_valid && i_drain_ready) begin
 			for (str_r = 0; str_r < ARRAY_ROWS; str_r = str_r + 1)
-				str_c[str_r * ARRAY_COLS + o_drain_idx] = o_drain_vec[str_r * ACC_W +: ACC_W]
-					+ ((STREAM && PRELOAD_BIAS) ? bias_q : 0);   // stream là tổng thô: bias chỉ cộng vào o_tile
+				str_c[str_r * ARRAY_COLS + o_drain_idx] = o_drain_vec[str_r * ACC_W +: ACC_W];
 			str_cnt = str_cnt + 1;
 		end
 	end
@@ -162,7 +161,7 @@ module tb_conv1d_tile_corner_unit #(
 		.i_ifmap_mem_wr_data(i_ifmap_mem_wr_data), .i_ifmap_mem_swap(i_ifmap_mem_swap),
 		.i_wgt_mem_wr_en(i_wgt_mem_wr_en), .i_wgt_mem_wr_addr(i_wgt_mem_wr_addr),
 		.i_wgt_mem_wr_data(i_wgt_mem_wr_data), .i_wgt_mem_swap(i_wgt_mem_swap),
-		.i_stream(STREAM[0]), .i_pool_en(1'b0), .i_drain_free(1'b1), .o_accept(), .o_drain_start(),
+		.i_stream(STREAM[0]), .i_no_more(1'b1), .i_drain_free(1'b1), .o_load_col_base(), .o_accept(), .o_drain_start(),
 		.i_row_base({CFG_W{1'b0}}), .i_col_base({CFG_W{1'b0}}), .o_post_row_base(), .o_post_col_base(),
 		.o_post_rows(), .o_post_cols(),
 		.i_row_len(row_len[CFG_W-1:0]), .i_row_skip(row_skip[ADDR_W-1:0]),
@@ -525,7 +524,7 @@ module tb_conv1d_tile_corner_unit #(
 		fill_and_swap(0, 0, 6, 1, 0);
 		i_k_len = 6; i_window_step = 1; i_active_rows = 3; i_active_cols = 3;
 		i_start = 1'b1; @(negedge i_clk); i_start = 1'b0;
-		while (o_core_state_dbg != (STREAM ? 3'd2 : 3'd6)) @(negedge i_clk);   // core S_PRE_WAIT; chạy liên tiếp không có preload nên lấy S_COMPUTE
+		while (o_core_state_dbg != (STREAM ? 3'd2 : 3'd6)) @(negedge i_clk);   // core S_PRE_WAIT; chạy liên tiếp nạp bias ở S_COMPUTE
 		do_reset;
 		tile(5, 1, ARRAY_ROWS, ARRAY_COLS, 0, 0, 0);
 		report("C18 reset giua luc preload roi chay tiep");

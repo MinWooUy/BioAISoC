@@ -22,6 +22,8 @@ module cnn_compute_core #(
 	input wire i_issue,
 	input wire i_more,
 	input wire i_drain_free,
+	input wire i_pass_start, i_pass_out,
+	output wire o_pass_tail,
 	output wire o_drain_start,
 	
 	// IFMAP stream đã được skew từ IFMAP feeder
@@ -76,6 +78,10 @@ module cnn_compute_core #(
 	wire[ARRAY_ROWS*ACC_W-1:0] preload_vec;
 	
 	assign o_feeder_start = feeder_start;
+	// synthesis translate_off
+	reg drain_shift_q;
+	always @(posedge i_clk) drain_shift_q <= drain_shift;
+	// synthesis translate_on
 	
 	// ---------
 	// Controller FSM
@@ -93,6 +99,7 @@ module cnn_compute_core #(
 		.i_issue(i_issue),
 		.i_more(i_more),
 		.i_drain_free(i_drain_free),
+		.i_pass_out(i_pass_out),
 		.o_drain_start(o_drain_start),
 
 		.o_preload_start(preload_start),
@@ -123,7 +130,7 @@ module cnn_compute_core #(
 		
 		.i_clear_acc(1'b0),
 		.i_scan_en(drain_shift | preload_shift),
-		.i_init_en(!i_stream),
+		.i_swap_en(i_stream),
 		.i_preload(preload_vec),
 		
 		// IFMAP stream
@@ -182,7 +189,9 @@ module cnn_compute_core #(
 		
 		.i_clr(psm_clr),
 		.i_drain_start(o_drain_start),
-		.i_add_bias(i_stream && i_preload_mode),
+		.i_stream(i_stream),
+		.i_pass_start(i_pass_start),
+		.o_pass_tail(o_pass_tail),
 		
 		.i_active_rows(i_active_rows),
 		.i_active_cols(i_active_cols),

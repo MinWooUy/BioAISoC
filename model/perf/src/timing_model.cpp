@@ -50,9 +50,29 @@ uint32_t weight_reads(const TileShape* s, uint32_t unit, bool aligned){
 	return n;
 }
 
+// Conv với shared_shift: mỗi lượt dịch đọc đủ C cột. Một lượt cho bias ô đầu, một lượt sau mỗi ô, một lượt xả ô cuối.
+// Còn lại: mỗi ô đọc bias của những cột nó dùng
+uint32_t bias_reads(const LayerPlan* lp, const HwParams* hw, const TimingProfile* p){
+	if(p->stream && p->shared_shift && !is_fc(lp->shapes[0].kind)) return hw->pe_cols * (lp->n_tiles + 2);
+
+	uint32_t n = 0;
+	for(uint32_t i = 0; i < lp->n_tiles; i++) n += tile_at(lp, i).cu;
+	return n;
+}
+
 static uint32_t load_phase(const TileShape* s, const HwParams* hw, const TimingProfile* p){
 	uint32_t bytes = read_bytes(hw, p);
 	return max(ifmap_reads(s, bytes, p->aligned), weight_reads(s, bytes, p->aligned)) + p->load_lat;
+}
+
+// Từ lúc ô vào mảng tới lúc mọi PE đã tráo bias với kết quả ô cũ: lượt dịch bắt đầu được
+static uint32_t swap_wait(const HwParams* hw){
+	return hw->pe_rows + hw->pe_cols + 1;
+}
+
+// Từ lúc lượt dịch bắt đầu tới lúc ô kế được vào mảng: bias cột cuối tới nơi vừa kịp phép nhân đầu tiên
+static uint32_t shift_wait(const HwParams* hw){
+	return max(hw->pe_cols - 1, 1);
 }
 
 // Các pha của một ô chạy một mình
@@ -74,16 +94,21 @@ TilePhase tile_phase(const TileShape* s, const HwParams* hw, const TimingProfile
 			t.write = 0;
 		}
 	}else if(p->stream){
-		t.launch = 0;       // bias cộng lúc xả, nên không có preload
+		t.launch = 0;       // bias cộng lúc xả, hoặc nạp trong lượt dịch dùng chung, nên không có pha preload riêng
 		t.preload = 0;
 		t.handshake = 0;
+		if(p->shared_shift){
+			// Kết quả chỉ ra shadow khi có ô sau (hoặc xung đẩy cuối lớp) vào mảng, rồi xả đủ C cột
+			t.compute = max(s->k + p->feed_c, swap_wait(hw) + shift_wait(hw)) + swap_wait(hw);
+			t.drain = hw->pe_cols + p->drain_c;
+		}
 	}
 
 	t.total = t.load + t.launch + t.preload + t.compute + t.drain + t.post + t.write + t.handshake + t.xs;
 	return t;
 }
 
-// Khoảng cách từ lúc ô prev vào mảng tới lúc ô s vào mảng, theo khâu phát ô của conv1d_tile_top.v
+// Khoảng cách từ lúc ô prev vào mảng tới lúc ô s vào mảng khi bias cộng lúc xả (RTL v1)
 TileGap tile_gap(const TileShape* s, const TileShape* prev, const HwParams* hw, const TimingProfile* p){
 	uint32_t R = hw->pe_rows, C = hw->pe_cols;
 	uint32_t rows_written = (s->kind == TK_CONV_POOL) ? R / 2 : R;
@@ -99,7 +124,49 @@ TileGap tile_gap(const TileShape* s, const TileShape* prev, const HwParams* hw, 
 	return g;
 }
 
-// Conv chạy gối nhau: đi theo đúng thứ tự phát ô của RTL (hàng ngoài, cột trong)
+// Conv chạy gối nhau, bias và kết quả dùng chung lượt dịch (khâu phát ô của conv1d_tile_top.v):
+//   ô i vào mảng -> đẩy kết quả ô i-1 ra shadow -> một lượt dịch xả ô i-1 và nạp bias ô i+1 -> ô i+1 được vào mảng.
+// Vòng cuối (i = n_tiles) là xung đẩy rỗng để xả ô cuối.
+static LayerTiming shared_shift_timing(const LayerPlan* lp, const HwParams* hw, const TimingProfile* p){
+	LayerTiming t = {};
+	TileShape prev = tile_at(lp, 0);
+	uint32_t first_load = load_phase(&prev, hw, p);
+	uint64_t enter = max(first_load, p->first_c + shift_wait(hw));   // lúc ô i vào mảng
+	uint64_t finish = 0;     // lúc ô gần nhất ghi xong
+	uint64_t drain_free = 0; // sớm nhất được xả ô kế
+	t.load_cycles = first_load;
+
+	for(uint32_t i = 1; i <= lp->n_tiles + 1; i++){
+		uint64_t shift = enter + swap_wait(hw);      // lượt dịch sau khi ô i-1 vào mảng
+		if(i >= 2){                                  // có ô i-2 để xả
+			TileShape out = tile_at(lp, i - 2);
+			shift = max(shift, drain_free);
+			uint64_t ready = shift + hw->pe_cols + p->drain_c + hw->pe_rows + p->post_c;
+			uint64_t write = max(ready, finish);     // khối ghi phục vụ từng ô một
+			finish = write + out.n_out + p->write_c;
+			drain_free = write + p->free_c;
+		}
+		if(i > lp->n_tiles) break;
+
+		uint64_t feed = enter + prev.k + p->feed_c;  // feeder phát xong ô trước
+		uint64_t back = shift + shift_wait(hw);      // bias của ô này đã vào shadow
+		uint64_t load = 0;
+		if(i < lp->n_tiles){
+			prev = tile_at(lp, i);
+			load = enter + load_phase(&prev, hw, p);
+		}
+		enter = max(max(load, feed), back);
+		if(enter == load && load > feed){
+			t.load_cycles += load - feed;
+		}else if(enter == back && back > feed){
+			t.back_cycles += back - feed;
+		}
+	}
+	t.cycles = finish;
+	return t;
+}
+
+// Conv chạy gối nhau, bias cộng lúc xả: đi theo đúng thứ tự phát ô của RTL (hàng ngoài, cột trong)
 static LayerTiming stream_timing(const LayerPlan* lp, const HwParams* hw, const TimingProfile* p){
 	LayerTiming t = {};
 	TileShape prev = {};
@@ -136,7 +203,7 @@ LayerTiming layer_timing(const LayerConfig* l, const LayerPlan* lp, const HwPara
 	bool fc = is_fc(lp->shapes[0].kind);
 
 	if(p->stream && !fc){
-		t = stream_timing(lp, hw, p);
+		t = p->shared_shift ? shared_shift_timing(lp, hw, p) : stream_timing(lp, hw, p);
 	}else{
 		for(uint32_t i = 0; i < lp->n_tiles; i++){
 			TileShape s = tile_at(lp, i);

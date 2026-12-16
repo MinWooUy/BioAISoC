@@ -7,7 +7,7 @@ module pe_top #(
 	
 	input wire i_clear_acc,
 	input wire i_scan_en,
-	input wire i_init_en,
+	input wire i_swap_en,	// 1: shadow chụp tổng của tile trước đúng lúc tile này lấy bias từ shadow
 	
 	input wire i_act_valid, i_wgt_valid,
 	input wire i_act_first, i_wgt_first,
@@ -74,7 +74,7 @@ module pe_top #(
 	end
 	
 	assign capture_en_d = act_last_q1 & wgt_last_q1;
-	assign capture_en = capture_en_q1; // add delay 1 cycle
+	assign capture_en = i_swap_en ? (act_first_q1 & wgt_first_q1) : capture_en_q1;
 	
 	// PE
 	ProcessingElement #(
@@ -88,7 +88,7 @@ module pe_top #(
 		.i_scan_en(i_scan_en), 
 		.i_capture_en(capture_en), 
 		.i_compute_en(compute_en),
-		.i_acc_init(acc_init), .i_init_en(i_init_en),
+		.i_acc_init(acc_init),
 		.i_image(i_a), .i_weight(i_b),
 		.i_pe(i_scan_in),
 	

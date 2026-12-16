@@ -89,7 +89,7 @@ module feed_lane#(
 			fifo_last_q <= 1'b0;
 		end else begin
 			fifo_rd_valid_q <= rd_fire;
-			fifo_first_q <= rd_fire & i_first;
+			fifo_first_q <= i_first;
 			fifo_last_q <= rd_fire & i_last;
 		end
 	end

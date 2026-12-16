@@ -148,9 +148,9 @@ LayerMetrics eval_layer(const LayerConfig* L, const HwParams* hw, const CostTabl
 		m.ifmap_rd += ifmap_reads(&s, bytes, aligned);   // ifmap loader: một cửa sổ cho mỗi hàng PE
 		m.wgt_rd += weight_reads(&s, bytes, aligned);    // weight loader: K byte cho mỗi cột PE
 		m.sram_rd_bytes += (uint64_t)unit * (ifmap_reads(&s, unit, aligned) + weight_reads(&s, unit, aligned));
-		m.sram_rd_bytes += 4u * s.cu;                    // bias 32 bit cho mỗi cột
 		if(s.kind != TK_CONV_GAP) m.sram_wr_bytes += s.n_out;   // fmap_writer; GAP cộng dồn vào thanh ghi, không ghi SRAM
 	}
+	if(plan.n_tiles > 0) m.sram_rd_bytes += 4u * bias_reads(&plan, hw, &cost->timing);   // bias 32 bit
 	if(L->flags & F_GAP_IN){                     // fc1: đóng gói hàng GAP_lo, GAP_hi, RR vào SRAM
 		uint32_t rr = L->gap_channels < L->k_len ? L->gap_channels : L->k_len;
 		m.sram_wr_bytes += (uint64_t)(cost->timing.gpack_rows - 1) * L->k_len + rr;
@@ -298,11 +298,11 @@ AsicPPA eval_asic(const LayerConfig* layers, int n_layers, const HwParams* hw, c
 	// Đọc FIFO: v0 mỗi bước k đọc mọi macro có lane đang dùng; v1, v2 mỗi từ chỉ đọc một lần rồi tách ra từng byte.
 	for(int i = 0; i < n_layers; i++){
 		LayerPlan plan = plan_layer(&layers[i], hw);
+		if(plan.n_tiles > 0) y.sram_rd += bias_reads(&plan, hw, p);
 		for(uint32_t j = 0; j < plan.n_tiles; j++){
 			TileShape s = tile_at(&plan, j);
 			uint32_t loads = ifmap_reads(&s, bytes, p->aligned) + weight_reads(&s, bytes, p->aligned);
 			y.sram_rd += p->aligned ? ifmap_reads(&s, 4, true) + weight_reads(&s, 4, true) : loads * bytes;
-			y.sram_rd += s.cu;
 			if(bytes == 1){
 				y.fifo_wr += loads;
 				y.fifo_rd += s.k * (ceil_div(s.ru, a->macro_lanes) + ceil_div(s.cu, a->macro_lanes));

@@ -14,7 +14,7 @@
 //   0 start   layer controller phat o                    4 post    hau xu ly bat dau
 //   1 accept  khau nap nhan o                            5 postv   hau xu ly xong
 //   2 feed    feeder bat dau phat o vao mang                6 wstart  fmap_writer nhan o
-//   3 drain   PE cuoi tinh xong, PSM bat dau xa          7 wdone   ghi xong
+//   3 drain   ket qua o da o shadow, PSM bat dau xa          7 wdone   ghi xong
 module tb_tile_timing;
 	parameter ARRAY_ROWS = 7;
 	parameter ARRAY_COLS = 7;
@@ -129,17 +129,18 @@ module tb_tile_timing;
 	endtask
 
 	// So chu ky 7x7 cua conv0..conv3, tinh tu lich phat o, khong lay tu mo phong 7x7:
-	//   phat o sau cach o truoc max(nap, K + 1, cho phan sau), nap = max(tong hang SRAM cua ru cua so, cua cu kenh) + 6
-	//   cho phan sau: xem muc CHO TILE VAO MANG trong conv1d_tile_top.v
+	//   phat o sau cach o truoc max(nap, K + 1, R + 2C), nap = max(tong hang SRAM cua ru cua so, cua cu kenh) + 6
+	//   R + 2C: R + C de moi PE trao shadow, C de mot luot dich keo bias cua o sau vao
+	//   o cuoi bat dau xa sau khi vao mang max(K + 1, R + 2C) + R + C chu ky, xa trong C buoc
 	//   ca layer = luc o cuoi ghi xong + 2*pad_next*cout + 7; hang so 7 hieu chinh tu mo phong mang 6x5
 	function integer board_cycles;
 		input integer l;
 		begin
 			case (l)
-				0: board_cycles = 4903;   // K = 7 lech hang SRAM nen mot so o doc them hang
-				1: board_cycles = 12335;
-				2: board_cycles = 14798;
-				default: board_cycles = 13711;
+				0: board_cycles = 3910;
+				1: board_cycles = 12341;
+				2: board_cycles = 14810;
+				default: board_cycles = 13726;
 			endcase
 		end
 	endfunction

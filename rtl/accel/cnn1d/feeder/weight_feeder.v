@@ -21,6 +21,7 @@ module weight_feeder #(
 	
 	// control
 	input wire i_start_tile,
+	input wire i_flush,	// phát riêng xung first, không có dữ liệu: đẩy tổng của tile cuối layer sang shadow
 	input wire [COL_W-1:0] i_active_cols,
 	input wire [ADDR_W-1:0] i_base_addr,  // trọng số của làn c bắt đầu ở i_base_addr + c*i_k_len
 	input wire [K_W-1:0] i_k_len,
@@ -134,7 +135,7 @@ module weight_feeder #(
 				.i_start(start), .i_start_pos(start_pos),
 				.i_seg_last(1'b0), .i_seg_skip({POS_W{1'b0}}),   // trọng số luôn liền
 				.o_ready(lane_ready[i]),
-				.i_first(first_raw), .i_last(last_raw),
+				.i_first(first_raw | i_flush), .i_last(last_raw),
 				
 				.wr_en(i_wr_en[i]), .rd_en(lane_rd_en[i]),
 				.wr_data(i_wr_data[i*RD_BYTES*DATA_W +: RD_BYTES*DATA_W]),

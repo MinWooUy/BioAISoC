@@ -74,18 +74,20 @@ module conv1d_tile_top #(
 	// CHẠY LIÊN TIẾP (i_stream = 1, dùng cho conv)
 	// i_start là xung báo có tile mới; cấu hình của nó phải đứng yên tới khi o_accept = 1.
 	// Trong khi tile trước đang tính thì tile sau được nạp sẵn vào FIFO, rồi vào mảng ngay khi
-	// feeder rảnh; xả và hậu xử lý chạy nền. Các tile chạy liên tiếp phải cùng K.
-	// i_stream = 0 (FC): mỗi lần một tile, bias nạp trước vào PE.
+	// feeder rảnh và bias của nó đã ở trong PE; xả và hậu xử lý chạy nền. Các tile chạy liên tiếp phải cùng K,
+	// và i_drain_ready phải luôn bằng 1.
+	// i_stream = 0 (FC): mỗi lần một tile, nạp bias rồi mới tính.
 	// =====================================================
 	input wire i_stream,
-	input wire i_pool_en,		// layer có MaxPool2: bộ ghi chỉ ghi nửa số hàng
 	input wire i_drain_free,	// phần sau PSM đã rảnh, được xả tile mới
+	input wire i_no_more,		// layer không còn tile nào sau các tile đã nhận
 	output wire o_accept,		// xung: đã chốt cấu hình của tile
-	output wire o_drain_start,	// xung: tile tính xong, bắt đầu xả
+	output wire o_drain_start,	// xung: bắt đầu xả một tile đã tính xong
 	
 	// Vị trí của tile trong output: vào cùng cấu hình, ra cùng o_post_tile
 	input wire [CFG_W-1:0] i_row_base,
 	input wire [CFG_W-1:0] i_col_base,
+	output wire [CFG_W-1:0] o_load_col_base,	// tile đang ở khâu nạp: bias của nó được nạp lúc xả tile cũ
 	output reg [CFG_W-1:0] o_post_row_base,
 	output reg [CFG_W-1:0] o_post_col_base,
 	output reg [ROW_W-1:0] o_post_rows,
@@ -217,6 +219,7 @@ module conv1d_tile_top #(
 	
 	wire ifmap_load_done;
 	wire wgt_load_done;
+	assign o_load_col_base = col_base_q;
 	wire loaded = ld_full && (ifmap_load_done_seen || ifmap_load_done) && (wgt_load_done_seen || wgt_load_done);
 	wire issue;                 // xung: tile ở khâu nạp vào mảng
 	wire core_run = (o_core_state_dbg == 3'd2);   // core ở S_COMPUTE
@@ -297,49 +300,57 @@ module conv1d_tile_top #(
 	end
 	
 	// =====================================================
-	// CHO TILE VÀO MẢNG (i_stream = 1): nạp xong và khoảng cách tới lúc tile trước vào đạt cả hai mức
-	//   1) feeder đã phát hết tile trước: K + 1
-	//   2) phần sau kịp rảnh trước khi tile sau tính xong:
-	//        R + 2C     : PE đầu không chụp đè lên shadow của tile trước đang xả
-	//        R + C + 4  : xả và hậu xử lý xong
-	//        H*C + 4    : bộ ghi xong, H = số hàng phải ghi (R/2 nếu có MaxPool2)
-	//      Tile sau ít hàng / cột hơn thì tính xong sớm hơn, nên cộng thêm phần chênh lệch.
+	// CHO TILE VÀO MẢNG (i_stream = 1)
+	// Mỗi PE chỉ có một shadow, dùng lần lượt cho bias rồi cho kết quả:
+	//   - lúc tile n vào PE: accumulator lấy bias n từ shadow, shadow nhận kết quả tile n-1 (cùng cạnh clock)
+	//   - sau khi mọi PE đã tráo: một lượt dịch ARRAY_COLS bước đẩy kết quả n-1 ra và kéo bias n+1 vào
+	// Mỗi tile vào mảng kéo theo đúng một lượt dịch. Tile chỉ được vào khi bias của nó đã nằm ở shadow.
+	// Hết tile thì phát một xung first rỗng (flush) để tile cuối cũng được tráo ra shadow.
 	// =====================================================
-	localparam GAP_DRAIN = ARRAY_ROWS + 2*ARRAY_COLS;
-	localparam GAP_POST = ARRAY_ROWS + ARRAY_COLS + 4;
-	localparam GAP_BACK = (GAP_DRAIN > GAP_POST) ? GAP_DRAIN : GAP_POST;
-	localparam WR_POOL = (ARRAY_ROWS/2)*ARRAY_COLS + 4;
-	localparam WR_FULL = ARRAY_ROWS*ARRAY_COLS + 4;
-	localparam [CFG_W-1:0] GAP_POOL = (GAP_BACK > WR_POOL) ? GAP_BACK : WR_POOL;
-	localparam [CFG_W-1:0] GAP_FULL = (GAP_BACK > WR_FULL) ? GAP_BACK : WR_FULL;
-	
 	wire core_start = (state_q == S_CORE_START);
 	wire core_feeder_start;      // lệnh phát của core: 1 chu kỳ sau issue (i_stream = 1)
+	reg flush_start, flush_q;    // cùng nhịp với core_feeder_start và với phần tử đầu ra khỏi FIFO
+	reg flushed;                 // đã phát flush của layer này
+	reg need_pass;               // tile vừa vào mảng chưa có lượt dịch
+	reg bias_have;               // bias của tile kế đã hoặc sắp nằm ở shadow
 	reg [CFG_W-1:0] since_feed;  // số chu kỳ kể từ lúc tile trước bắt đầu vào mảng, bão hòa
-	reg [CFG_W-1:0] gap_back;    // mức 2, trừ 1 vì lệnh phát ra sau issue 1 chu kỳ
-	reg [ROW_W-1:0] last_rows;   // kích thước của tile vào mảng gần nhất
-	reg [COL_W-1:0] last_cols;
-	wire [ROW_W-1:0] fewer_rows = (last_rows > active_rows_q) ? last_rows - active_rows_q : {ROW_W{1'b0}};
-	wire [COL_W-1:0] fewer_cols = (last_cols > active_cols_q) ? last_cols - active_cols_q : {COL_W{1'b0}};
+	wire feed_start = core_feeder_start || flush_start;
+	wire feeder_free = (since_feed >= k_len_q);
+	wire swapped = !feed_start && (since_feed >= ARRAY_ROWS + ARRAY_COLS);
+	wire pass_tail;
 	
-	wire core_take = i_stream && loaded && (n_tile != 2'd2) && (since_feed >= k_len_q) && (since_feed >= gap_back);
+	wire no_more = i_no_more && !pending && !ld_full;
+	wire has_out = (n_tile == 2'd2) || flushed;
+	wire pass_start = i_stream && core_run && need_pass && swapped && pass_tail
+	                  && (ld_full || no_more) && (!has_out || i_drain_free);
+	
+	wire core_take = i_stream && loaded && (n_tile != 2'd2) && feeder_free && bias_have && pass_tail;
+	wire flush_issue = i_stream && core_run && no_more && (n_tile == 2'd1) && !flushed && !need_pass && feeder_free && pass_tail;
 	assign issue = i_stream ? core_take : core_start;
 	
 	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			since_feed <= {CFG_W{1'b1}};
-			gap_back <= {CFG_W{1'b0}};
-			last_rows <= {ROW_W{1'b0}};
-			last_cols <= {COL_W{1'b0}};
+			flush_start <= 1'b0;
+			flush_q <= 1'b0;
+			flushed <= 1'b0;
+			need_pass <= 1'b0;
+			bias_have <= 1'b0;
 		end else begin
-			if(core_feeder_start) since_feed <= 1;
+			if(feed_start) since_feed <= 1;
 			else if(!(&since_feed)) since_feed <= since_feed + 1'b1;
 			
-			gap_back <= (i_pool_en ? GAP_POOL : GAP_FULL) + fewer_rows + fewer_cols - 1'b1;
-			if(issue) begin
-				last_rows <= active_rows_q;
-				last_cols <= active_cols_q;
-			end
+			flush_start <= flush_issue;
+			flush_q <= flush_start;
+			
+			if(state_q == S_IDLE) flushed <= 1'b0;
+			else if(flush_issue) flushed <= 1'b1;
+			
+			if(core_start || core_take || flush_issue) need_pass <= 1'b1;
+			else if(pass_start) need_pass <= 1'b0;
+			
+			if(pass_start) bias_have <= ld_full;
+			else if(core_take) bias_have <= 1'b0;
 		end
 	end
 	
@@ -494,6 +505,7 @@ module conv1d_tile_top #(
 		
 		// Feed
 		.i_feed_start(core_feeder_start),
+		.i_flush(flush_q),
 		.i_feed_step(global_feed_step),
 		
 		.o_ready(ifmap_ready),
@@ -547,6 +559,7 @@ module conv1d_tile_top #(
 		
 		// Feed
 		.i_feed_start(core_feeder_start),
+		.i_flush(flush_q),
 		.i_feed_step(global_feed_step),
 		
 		.o_ready(wgt_ready),
@@ -592,8 +605,11 @@ module conv1d_tile_top #(
 		
 		.i_stream(i_stream),
 		.i_issue(core_take),
-		.i_more(pending || ld_full || (n_tile == 2'd2)),
+		.i_more(!flushed || (n_tile == 2'd2)),
 		.i_drain_free(i_drain_free),
+		.i_pass_start(pass_start),
+		.i_pass_out(pass_start && has_out),
+		.o_pass_tail(pass_tail),
 		.o_drain_start(o_drain_start),
 		
 		// IFMAP stream
@@ -720,12 +736,8 @@ module conv1d_tile_top #(
 	// synthesis translate_off
 	// Hai điều khâu phát tile phải bảo đảm
 	always @(posedge i_clk) if(!i_reset && i_stream && n_tile != 0) begin
-		if(u_compute_core.sa_tile_done && !o_drain_start) begin
-			$display("[FAIL] %m t=%0t: tile da tinh xong ma PSM / hau xu ly chua ranh", $time);
-			$finish;
-		end
-		if(u_compute_core.sa_capture_done[0] && u_compute_core.drain_shift) begin
-			$display("[FAIL] %m t=%0t: PE(0,0) chup ket qua moi trong luc dang xa tile truoc", $time);
+		if(|(u_compute_core.sa_capture_done) && u_compute_core.drain_shift_q) begin
+			$display("[FAIL] %m t=%0t: co PE trao shadow trong luc dang dich", $time);
 			$finish;
 		end
 	end
