@@ -36,7 +36,7 @@ module pe_top #(
 	assign acc_init = i_act_first & i_wgt_first;
 	
 	// Propagation data 1cycle/hop
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			act_valid_q1 <= 1'b0;
 			wgt_valid_q1 <= 1'b0;
@@ -65,7 +65,7 @@ module pe_top #(
 	assign o_wgt_last = wgt_last_q1;	
 	
 	// delay capture_en total 2 cycle
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			capture_en_q1 <= 1'b0;
 		end else begin
@@ -97,7 +97,7 @@ module pe_top #(
 	);	
 	
 	// When shadow capture completed
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			capture_done_q1 <= 1'b0;
 		end else begin

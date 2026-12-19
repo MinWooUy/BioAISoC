@@ -10,7 +10,7 @@ module shadow_register(
 	output reg[31:0] o_scan_out
 );
 
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			o_scan_out <= 32'b0;
 		end else if(i_capture_en) begin

@@ -55,7 +55,7 @@ module tensor_pingpong_buffer#(
 	//		WRITE bank0
 	reg read_bank_q;
 	
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			read_bank_q <= 1'b0;
 		end else begin

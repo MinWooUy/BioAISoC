@@ -158,7 +158,7 @@ module conv1d_weight_loader #(
 	end
 
 	// FSM + pipeline
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			state_q <= S_IDLE;
 			col_cnt_q <= {COL_W{1'b0}};

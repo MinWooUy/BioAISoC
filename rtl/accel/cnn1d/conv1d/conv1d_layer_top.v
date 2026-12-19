@@ -80,6 +80,7 @@ module conv1d_layer_top #(
   input wire i_gap_en,
   input wire [CFG_W-1:0] i_pad_next, // Padding của layer sau (số vị trí 0 mỗi đầu)
   input wire [3:0] i_flags, // xem dau file: out_int32, argmax, row_combine, gap_in
+  input wire i_relu_en,     // 1: ReLU + [0, 127], 0: tat ReLU -> [-127, 127]
   input wire [ADDR_W-1:0] i_w_base, // dia chi goc trong so cua layer trong bank DOC weight
   input wire [CFG_W-1:0] i_b_base,  // dia chi goc bias: bias kenh c o bias_mem[i_b_base + c]
   // Dilation d: i_row_len = Cin, i_row_skip = (d-1)*Cin, i_k_len la boi cua i_row_len. i_row_skip = 0: cua so lien
@@ -97,7 +98,10 @@ module conv1d_layer_top #(
 
   output wire o_busy, 
   output wire o_done,  // xung 1 chu kỳ khi cả layer đã ghi xong
-  output wire o_err // Overrun của fmap writer
+  output wire o_err, // Overrun của fmap writer
+  output wire o_cfg_err,
+  output wire o_ifmap_read_bank,
+  output wire o_wgt_read_bank
 
 );
   localparam OUT_ADDR_W = (IFMAP_MEM_DEPTH <= 1) ? 1 : $clog2(IFMAP_MEM_DEPTH);
@@ -109,7 +113,7 @@ module conv1d_layer_top #(
 	reg [ADDR_W-1:0] window_step_q;
 	reg [CFG_W-1:0] row_len_q;
 	reg [ADDR_W-1:0] row_skip_q;
-	reg pool_q, gap_q;
+	reg pool_q, gap_q, relu_en_q;
 	reg [3:0] flags_q;
 	reg [ADDR_W-1:0] w_base_q;
 	reg [CFG_W-1:0] b_base_q;
@@ -326,14 +330,14 @@ module conv1d_layer_top #(
 		.o_busy(tile_busy), .o_done(),
 		.o_state_dbg(), .o_core_state_dbg(),
 		.o_ifmap_loader_state(), .o_wgt_loader_state(),
-		.o_ifmap_read_bank(), .o_ifmap_write_bank(),
-		.o_wgt_read_bank(), .o_wgt_write_bank(),
+		.o_ifmap_read_bank(o_ifmap_read_bank), .o_ifmap_write_bank(),
+		.o_wgt_read_bank(o_wgt_read_bank), .o_wgt_write_bank(),
 
 		.i_post_shift(post_shift),
-		.i_post_relu(1'b1),
+		.i_post_relu(relu_en_q),
 		.o_post_tile(post_tile),
 		.o_post_valid(post_valid),
-		.o_cfg_err(),
+		.o_cfg_err(o_cfg_err),
 
 		.i_dbg_rd_en(i_dbg_rd_en), .i_dbg_rd_addr(i_dbg_rd_addr),
 		.o_dbg_rd_data(o_dbg_rd_data), .o_dbg_rd_valid(o_dbg_rd_valid)
@@ -387,7 +391,7 @@ module conv1d_layer_top #(
 	// T2 = P2 + bias: dung la "+ P2 + bias" cua cong thuc
 	wire signed [39:0] comb_y = rsr40(comb_x_q, preshift_rd) + {{8{t2_q[ACC_W-1]}}, t2_q};
 	wire signed [39:0] comb_q = rsr40(comb_y_q, so_rd); // tang 2
-	wire [7:0] comb_h = comb_q[39] ? 8'd0 : (comb_q > 40'sd127) ? 8'd127 : comb_q[7:0];
+	wire [7:0] comb_h = (relu_en_q && comb_q[39]) ? 8'd0 : (comb_q < -40'sd127) ? -8'sd127 : (comb_q > 40'sd127) ? 8'd127 : comb_q[7:0];
 
 	wire tile_ready = post_valid && (lstate == L_RUN);
 	assign i32_wr_en = (xs == XS_I32);
@@ -543,7 +547,7 @@ module conv1d_layer_top #(
 			lstate <= L_IDLE;
 			out_len_q <= 0; cout_q <= 0; k_len_q <= 0; pad_q <= 0; window_step_q <= 0;
 			row_len_q <= 0; row_skip_q <= 0;
-			pool_q <= 0; gap_q <= 0; flags_q <= 0; gap_cout_q <= 0;
+			pool_q <= 0; gap_q <= 0; relu_en_q <= 1'b1; flags_q <= 0; gap_cout_q <= 0;
 			w_base_q <= 0; b_base_q <= 0;
 			pad_i <= 0; pk_r <= 0; pk_j <= 0;
 			done_q <= 0;
@@ -555,6 +559,7 @@ module conv1d_layer_top #(
 					window_step_q <= i_window_step;
 					row_len_q <= i_row_len; row_skip_q <= i_row_skip;
 					pool_q <= i_pool_en; gap_q <= i_gap_en;
+					relu_en_q <= i_relu_en;
 					flags_q <= i_flags;
 					w_base_q <= i_w_base; b_base_q <= i_b_base;
 					if(i_gap_en) gap_cout_q <= i_cout;

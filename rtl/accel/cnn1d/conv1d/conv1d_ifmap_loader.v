@@ -140,7 +140,7 @@ module conv1d_ifmap_loader #(
 	end
 
 	// FSM + pipeline
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			state_q <= S_IDLE;
 			row_cnt_q <= {ROW_W{1'b0}};

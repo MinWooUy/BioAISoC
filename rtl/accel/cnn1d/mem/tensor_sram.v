@@ -52,7 +52,9 @@ module tensor_sram#(
 
 		if (i_rd_en)
 			o_rd_data <= mem[rd_row];
+	end
 
+	always @(posedge i_clk or posedge i_reset) begin
 		if (i_reset)
 			o_rd_valid <= 1'b0;
 		else

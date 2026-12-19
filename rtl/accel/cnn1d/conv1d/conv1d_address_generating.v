@@ -105,7 +105,7 @@ module conv1d_address_generating #(
 	assign o_window_last = busy_q && (window_cnt_q == num_windows_q - 1'b1);
 	
 	// AGU control
-	always @(posedge i_clk) begin
+	always @(posedge i_clk or posedge i_reset) begin
 		if(i_reset) begin
 			window_base_q <= 0;
 			offset_q <= 0;

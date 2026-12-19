@@ -87,12 +87,13 @@ module layer_core #(
 		.i_shift_wr_en(shift_wr_en), .i_shift_wr_addr(shift_wr_addr), .i_shift_wr_data(shift_wr_data),
 		.i_layer_start(layer_start), .i_out_len(out_len), .i_cout(cout), .i_k_len(k_len),
 		.i_window_step(window_step), .i_pool_en(pool_en), .i_gap_en(gap_en), .i_pad_next(pad_next),
-		.i_flags(layer_flags), .i_w_base(layer_w_base), .i_b_base(layer_b_base),
+		.i_flags(layer_flags), .i_relu_en(1'b1), .i_w_base(layer_w_base), .i_b_base(layer_b_base),
 		.i_row_len(layer_row_len), .i_row_skip(layer_row_skip),
 		.i_gap_rd_idx(gap_rd_idx), .o_gap_rd_data(gap_rd_data),
 		.i_dbg_rd_en(dbg_rd_en), .i_dbg_rd_addr(dbg_rd_addr),
 		.o_dbg_rd_data(dbg_rd_data), .o_dbg_rd_valid(dbg_rd_valid),
-		.o_busy(layer_busy), .o_done(layer_done), .o_err(layer_err)
+		.o_busy(layer_busy), .o_done(layer_done), .o_err(layer_err),
+		.o_cfg_err(), .o_ifmap_read_bank(), .o_wgt_read_bank()
   );
 
 endmodule

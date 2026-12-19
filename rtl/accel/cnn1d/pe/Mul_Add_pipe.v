@@ -8,7 +8,7 @@ module Mul_Add_pipe(
 	output reg acc_init_q, compute_en_q,
 	output reg[15:0] ResultMul_pipe
 ); 
-	always @(posedge clk) begin
+	always @(posedge clk or posedge reset) begin
 		if(reset) begin
 			ResultMul_pipe <= 0;
 			acc_init_q <= 0;
