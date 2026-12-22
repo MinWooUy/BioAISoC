@@ -32,6 +32,12 @@ Dữ liệu đặt ngoài repo, trỏ bằng biến môi trường (không đặ
 $env:BIOAISOC_DATA = "<thư mục dữ liệu>"
 ```
 
+```git bash
+source /d/venvs/bioaisoc_ml/Scripts/activate
+export BIOAISOC_DATA="D:/Datasets/BioAISoC"
+export PATH="/c/msys64/ucrt64/bin:$PATH" # Cần cho gcc khi chạy ml.ppg.check_dsp
+```
+
 | Thư mục con | Nguồn |
 |---|---|
 | `mitbih/` | PhysioNet, MIT-BIH Arrhythmia Database (`mitdb`) |
