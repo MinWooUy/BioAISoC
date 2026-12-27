@@ -335,6 +335,23 @@ module tb_cnn1d_csr;
         csr_read(ADDR_IRQ_STATUS, rdata); check32(rdata, 32'h0000_0004, "T8c_CFG_ERR_set");
         csr_write(ADDR_IRQ_STATUS, 32'h0000_0004);
 
+        // 8d: GAP without ReLU (GAP memory adds unsigned bytes)
+        csr_write(ADDR_CFG_SHAPE,  32'h0040_002D);
+        csr_write(ADDR_CFG_WINDOW, 32'h0040_00C0);
+        csr_write(ADDR_CFG_MODE,   32'h1000_0100); // NO_RELU=1, gap=1
+        csr_write(ADDR_CFG_BASE,   32'h0000_0000);
+        csr_write(ADDR_CTRL,       32'h0000_0001);
+        check32({31'd0, o_layer_start}, 32'd0, "T8d_gap_no_relu_blocked");
+        csr_read(ADDR_IRQ_STATUS, rdata); check32(rdata, 32'h0000_0004, "T8d_CFG_ERR_set");
+        csr_write(ADDR_IRQ_STATUS, 32'h0000_0004);
+
+        // 8e: same layer, NO_RELU without GAP is still allowed
+        csr_write(ADDR_CFG_MODE,   32'h1000_0000);
+        csr_write(ADDR_CTRL,       32'h0000_0001);
+        check32({31'd0, o_layer_start}, 32'd1, "T8e_no_relu_start");
+        csr_read(ADDR_IRQ_STATUS, rdata); check32(rdata, 32'h0000_0000, "T8e_no_CFG_ERR");
+        @(posedge i_clk); #1;
+
         // ============================================================
         // T9: Real model layers PASS (PPG v1 conv3 d=8 & ECG v1 fc1)
         // ============================================================

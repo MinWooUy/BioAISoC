@@ -38,6 +38,7 @@ build/
 report/
 docs/rules/
 docs/rtl/src/
+docs/soc/ref/
 
 # Du lieu va ket qua lon
 ml/data/

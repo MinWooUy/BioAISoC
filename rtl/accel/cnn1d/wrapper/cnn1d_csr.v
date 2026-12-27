@@ -166,7 +166,7 @@ module cnn1d_csr #(
 	wire cfg_base_bad = ({16'd0, w_base_q} + ({16'd0, cout_q} * {16'd0, k_len_q}) > WGT_MEM_DEPTH)
                  		|| ({1'b0,  b_base_q} + {1'b0, cout_q} > BIAS_DEPTH);
 
-	// 3. Kiểm tra tổ hợp cờ (cf_i32, cf_am, cf_rc, cf_gin) — bit 28 NO_RELU đã mở nên không báo lỗi
+	// 3. Kiểm tra tổ hợp cờ (cf_i32, cf_am, cf_rc, cf_gin) và NO_RELU: GAP cộng byte không dấu nên lớp GAP phải bật ReLU
 	wire cf_i32 = flags_q[0];
 	wire cf_am  = flags_q[1];
 	wire cf_rc  = flags_q[2];
@@ -175,6 +175,7 @@ module cnn1d_csr #(
 	wire cfg_flags_bad = mode_rsv_bad_q
                   || (cf_am  && !cf_i32)
                   || (cf_i32 &&  cf_rc)
+                  || (gap_en_q && no_relu_q)
                   || (cf_gin && !cf_rc)
                   || ((cf_i32 || cf_rc) && (pool_en_q || gap_en_q || (pad_next_q != 16'd0)))
                   || (cf_i32 && ((out_len_q != 16'd1) || (({2'b00, cout_q, 2'b00} + 18'd1) > IFMAP_MEM_DEPTH)))
