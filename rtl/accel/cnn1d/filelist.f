@@ -76,3 +76,10 @@ top/cnn_pipeline_controller.v
 post/conv1d_post_process.v
 post/maxpool1d2.v
 post/fmap_writer.v
+
+// Wrapper
+wrapper/cnn1d_ahbl_if.v
+wrapper/cnn1d_byte_split.v
+wrapper/cnn1d_csr.v
+wrapper/cnn1d_wrapper.v
+wrapper/icg_cell.v

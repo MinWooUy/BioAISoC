@@ -280,6 +280,7 @@ module tb_cnn1d_csr;
         csr_write(ADDR_CTRL, 32'h0000_0007); // illegal while busy
         check32({31'd0, o_layer_start}, 32'd0, "T6_ctrl_blocked_start");
         check32({31'd0, o_x_swap},      32'd0, "T6_ctrl_blocked_xswap");
+        check32({31'd0, o_cg_bypass},   32'd1, "T6_ctrl_blocked_cg_bypass"); // still 1 from T5
         csr_read(ADDR_IRQ_STATUS, rdata); check32(rdata, 32'h0000_0008, "T6_ACC_ERR_set");
 
         // CFG_* write while busy is allowed
@@ -373,6 +374,16 @@ module tb_cnn1d_csr;
         csr_write(ADDR_CFG_DILATION, 32'h0000_0000);
         csr_write(ADDR_CTRL,         32'h0000_0001);
         check32({31'd0, o_layer_start}, 32'd1, "T9b_ECG_fc1_start");
+        @(posedge i_clk); #1;
+
+        // 9c: CG_BYPASS follows every accepted CTRL write, START included
+        csr_write(ADDR_CTRL, 32'h0000_0009); // START + CG_BYPASS
+        check32({31'd0, o_layer_start}, 32'd1, "T9c_start_with_bypass");
+        check32({31'd0, o_cg_bypass},   32'd1, "T9c_cg_bypass_set_by_start");
+        @(posedge i_clk); #1;
+        csr_write(ADDR_CTRL, 32'h0000_0001); // plain START clears it
+        check32({31'd0, o_layer_start}, 32'd1, "T9c_plain_start");
+        check32({31'd0, o_cg_bypass},   32'd0, "T9c_cg_bypass_cleared_by_start");
         @(posedge i_clk); #1;
 
         // Summary

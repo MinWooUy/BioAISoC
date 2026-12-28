@@ -10,6 +10,7 @@
 #   sim/run_tb.sh --param ARRAY_ROWS=7 --param ARRAY_COLS=7 tb_conv1d_tile_top
 #   MODEL=ppg WINDOWS=2 sim/run_tb.sh --iverilog tb_model_layers   # trọn một mạng (ecg | ppg), không nằm trong all
 #   EXPORT=../../../ml/export/ppg_v0 MODEL=ppg sim/run_tb.sh --iverilog tb_model_layers   # bộ trọng số khác bộ mặc định
+#   MODEL=ppg CYCLES=85613 sim/run_tb.sh tb_cnn1d_wrapper   # trọn mạng qua bus AHB, kiểm cả tổng CYCLES; bỏ MODEL thì chỉ chạy lớp nhỏ
 #   DUMP=../../../build/dbg LAYERS=2 MODEL=ecg sim/run_tb.sh --iverilog tb_model_layers     # ghi đầu ra từng lớp để so bằng common/compare.py; chỉ chạy 2 lớp đầu
 #
 # Mã thoát: 0 khi mọi testbench PASS, 1 khi có testbench lỗi hoặc FAIL.
@@ -89,13 +90,16 @@ tb_args() {
 		tb_post_process)
 			"${PYTHON:-python}" sim/gen_post_vectors.py "$OUT/post_vectors.txt" > /dev/null || return 1
 			TB_ARGS+=("+vectors=$OUT/post_vectors.txt") ;;
-		tb_model_layers)
+		tb_model_layers | tb_cnn1d_wrapper)
+			# Wrapper: không đặt MODEL thì chỉ chạy các nhóm lớp nhỏ, không cần vector
+			[ "$1" = tb_cnn1d_wrapper ] && [ -z "${MODEL:-}" ] && return 0
 			local model=${MODEL:-ppg} export_dir=()
 			[ -n "${EXPORT:-}" ] && export_dir=(--export "$EXPORT")
 			"${PYTHON:-python}" ../../../model/scripts/gen_c_model.py --model "$model" "${export_dir[@]}" \
 				--rtl-vectors "$OUT/$model" --windows "${WINDOWS:-1}" > /dev/null || return 1
 			TB_ARGS+=("+dir=$OUT/$model")
 			[ -n "${LAYERS:-}" ] && TB_ARGS+=("+layers=$LAYERS")
+			[ -n "${CYCLES:-}" ] && TB_ARGS+=("+cycles=$CYCLES")
 			if [ -n "${DUMP:-}" ]; then mkdir -p "$DUMP/rtl"; TB_ARGS+=("+dump=$DUMP/rtl"); fi ;;
 	esac
 }

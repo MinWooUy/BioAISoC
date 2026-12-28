@@ -34,6 +34,7 @@ module cnn1d_ahbl_if#(
 	input wire [DATA_WIDTH - 1:0] i_csr_rdata,
 	output wire o_access_err,
 	input wire i_busy,
+	input wire i_swap, // o_x_swap | o_w_swap: bank đổi ở cuối chu kỳ này
 
 	// cnn1d_byte_split
 	output wire o_split_valid,
@@ -137,22 +138,22 @@ module cnn1d_ahbl_if#(
 
 	// Điều phối CSR / Byte split / Access guard ở pha dữ liệu
 	wire valid_tx = active_q && !acc_err;
+	wire csr_in_range = is_csr && (addr_q[11:8] == 4'd0); // Tránh wrap 0x0100 ... 0x0FFF vào 0x00 .. 0xFF
+	wire mem_tx = valid_tx && is_mem;
 	
-	assign o_csr_wr_en = valid_tx && is_csr && write_q;
+	assign o_csr_wr_en = valid_tx && csr_in_range && write_q;
 	assign o_csr_addr = addr_q[7:0];
 	assign o_csr_wdata = HWDATA;
 	assign o_access_err = active_q && acc_err;
 
-	assign o_split_valid = valid_tx && is_mem;
+	assign o_split_valid = mem_tx && !i_swap; // Đang đổi bank: chờ 1 chu kỳ để không truy cập bank cũ
 	assign o_split_write = write_q;
 	assign o_split_region = split_region;
 	assign o_split_addr = mem_offset;
 	assign o_split_size = size_q[1:0];
 	assign o_split_wdata = HWDATA; 
 
-	wire csr_in_range = is_csr && (addr_q[11:8] == 4'd0); // Tránh wrap 0x0100 ... 0x0FFF vào 0x00 .. 0xFF
-
-	assign HREADYOUT = o_split_valid ? i_split_done : 1'b1;
+	assign HREADYOUT = !mem_tx || (o_split_valid && i_split_done);
 	assign HRDATA = (!valid_tx || write_q) ? 32'd0 : csr_in_range ? i_csr_rdata : is_mem ? i_split_rdata : 32'd0;
 endmodule
 
