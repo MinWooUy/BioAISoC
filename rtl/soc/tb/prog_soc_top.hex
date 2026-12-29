@@ -1,0 +1,16 @@
+// Chuong trinh chinh, nam o 0x2000_0000
+200012B7   // #1  lui  x5, 0x20001      x5 = 0x2000_1000 (SRAM)
+500003B7   // #2  lui  x7, 0x50000      x7 = 0x5000_0000 (wrapper)
+0003A303   // #3  lw   x6, 0(x7)        doc HW_ID
+0062A023   // #4  sw   x6, 0(x5)        cat HW_ID vao 0x2000_1000
+50010437   // #5  lui  x8, 0x50010      x8 = 0x5001_0000 (FMAP)
+00642023   // #6  sw   x6, 0(x8)        ghi FMAP: wrapper bat CPU cho
+30000537   // #7  lui  x10, 0x30000     x10 = 0x3000_0000 (dia chi trong)
+00052583   // #8  lw   x11, 0(x10)      bus bao loi, CPU nhay toi #65
+0000006F   // #9  j    .                khong duoc chay toi day
+
+// Ham xu ly loi, nam o 0x2000_0100 = tu thu 0x40
+@40
+34202673   // #65 csrr x12, mcause      ma loi: 5 = loi khi doc
+00C2A223   // #66 sw   x12, 4(x5)       cat ma loi vao 0x2000_1004
+0000006F   // #67 j    .                dung tai cho

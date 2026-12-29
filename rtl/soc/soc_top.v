@@ -1,101 +1,60 @@
 `default_nettype none
 
-module soc_top (
+module soc_top#(
+	parameter SRAM_PRELOAD = "" // file hex chứa chương trình CPU
+)(
 	input wire HCLK, HRESETn,
-	input wire[31:0] HADDR,
-	input wire[1:0] HTRANS,
-	input wire HWRITE,
-	input wire[2:0] HSIZE,
-	input wire[31:0] HWDATA,
-
-	output wire[31:0] HRDATA,
-	output wire HRESP, HREADY,
 	output wire o_irq
 );
-	wire [31:0] sram0_haddr, sram0_hwdata, sram0_hrdata;
-	wire [2:0] sram0_hsize;
-	wire [1:0] sram0_htrans;
-	wire sram0_hwrite, sram0_hready, sram0_hready_resp, sram0_hresp;
 
-	wire [31:0] cnn_haddr, cnn_hwdata, cnn_hrdata;
-	wire [2:0] cnn_hsize;
-	wire [1:0] cnn_htrans;
-	wire cnn_hwrite, cnn_hready, cnn_hready_resp, cnn_hresp;
+	localparam [31:0] SRAM = 32'h2000_0000;
 
-	// ahbl_splitter (bộ chia)
-	ahbl_splitter #(
-		.N_PORTS(2),
-		.ADDR_MAP({32'h5000_0000, 32'h2000_0000}), // cnn1d , sram 64KB
-		.ADDR_MASK({32'hFFFC_0000, 32'hFFFF_0000})
-	)u_split(
-		.clk(HCLK), .rst_n(HRESETn),
-		
-		.src_hready(HREADY), .src_hready_resp(HREADY), .src_hresp(HRESP),
-		.src_haddr(HADDR), .src_hwrite(HWRITE), .src_htrans(HTRANS), .src_hsize(HSIZE),
-		.src_hburst(3'b000), .src_hprot(4'b0011), .src_hmastlock(1'b0),
-		.src_hwdata(HWDATA), .src_hrdata(HRDATA),
-		.dst_hready({cnn_hready, sram0_hready}),
-		.dst_hready_resp({cnn_hready_resp, sram0_hready_resp}),
-		.dst_hresp({cnn_hresp, sram0_hresp}),
-		.dst_haddr({cnn_haddr, sram0_haddr}),
-		.dst_hwrite({cnn_hwrite, sram0_hwrite}),
-		.dst_htrans({cnn_htrans, sram0_htrans}),
-		.dst_hsize({cnn_hsize, sram0_hsize}),
-		.dst_hwdata({cnn_hwdata, sram0_hwdata}),
-		.dst_hrdata({cnn_hrdata, sram0_hrdata}),
-		.dst_hburst(), .dst_hprot(), .dst_hmastlock()
+	// Bus AHB giữa CPU và soc_bus
+	wire [31:0] HADDR, HWDATA, HRDATA;
+	wire [1:0] HTRANS;
+	wire [2:0] HSIZE;
+	wire [3:0] HPROT;
+	wire HWRITE, HREADY, HRESP;
+	wire pwrup, unblock;
+
+	// CPU
+	hazard3_cpu_1port #(
+		.RESET_VECTOR(SRAM), // Lệnh đầu tiên nằm ở đầu SRAM
+		.MTVEC_INIT (SRAM + 32'h100) // Nơi nhảy tới khi có lỗi
+	) u_cpu(
+		.clk(HCLK), .clk_always_on(HCLK), .rst_n(HRESETn),
+
+		// bus AHB
+		.haddr(HADDR), .hwrite(HWRITE), .htrans(HTRANS), .hsize(HSIZE), .hprot(HPROT),
+		.hwdata(HWDATA), .hrdata(HRDATA), .hready(HREADY), .hresp(HRESP), .hexokay(1'b1),
+		.hburst(), .hmastlock(), .hmaster(), .hexcl(),
+
+		// Không dùng tiết kiệm điện: nối vòng
+		.pwrup_req(pwrup), .pwrup_ack(pwrup), .unblock_out(unblock), .unblock_in(unblock), .clk_en(),
+
+		// ngắt từ wrapper
+		.fence_i_vld(), .fence_d_vld(), .fence_rdy(1'b1),
+		.irq(1'b0), .soft_irq(1'b0), .timer_irq(1'b0),
+		.mhartid_val(32'd0), .eco_version(4'd0),
+
+		// Không dùng gỡ lỗi (DEBUG_SUPPORT = 0)
+		.dbg_req_halt(1'b0), .dbg_req_halt_on_reset(1'b0), .dbg_req_resume(1'b0),
+		.dbg_halted(), .dbg_running(),
+		.dbg_data0_rdata(32'd0), .dbg_data0_wdata(), .dbg_data0_wen(),
+		.dbg_instr_data(32'd0), .dbg_instr_data_vld(1'b0), .dbg_instr_data_rdy(),
+		.dbg_instr_caught_exception(), .dbg_instr_caught_ebreak(),
+		.dbg_sbus_addr(32'd0), .dbg_sbus_write(1'b0), .dbg_sbus_size(2'd0), .dbg_sbus_vld(1'b0),
+		.dbg_sbus_wdata(32'd0), .dbg_sbus_rdy(), .dbg_sbus_err(), .dbg_sbus_rdata()
 	);
 
-	// ahb_sync_sram: sram 64KB
-	ahb_sync_sram #(
-		.DEPTH(16384)
-	) u_sram(
-		// Globals
-		.clk(HCLK),
-		.rst_n(HRESETn),
-
-		// AHB lite slave interface
-		.ahbls_hready_resp(sram0_hready_resp),
-		.ahbls_hready(sram0_hready),
-		.ahbls_hresp(sram0_hresp),
-		.ahbls_haddr(sram0_haddr),
-		.ahbls_hwrite(sram0_hwrite),
-		.ahbls_htrans(sram0_htrans),
-		.ahbls_hsize(sram0_hsize),
-		.ahbls_hburst(3'b000),
-		.ahbls_hprot(4'b0011),
-		.ahbls_hmastlock(1'b0),
-		.ahbls_hwdata(sram0_hwdata),
-		.ahbls_hrdata(sram0_hrdata)
-	);
-
-	// cnn1d_wrapper
-	cnn1d_wrapper #(
-		.VERSION(2),
-		.ARRAY_ROWS(4), .ARRAY_COLS(4),
-		.IFMAP_MEM_DEPTH(4096),
-		.WGT_MEM_DEPTH(16384),
-		.FEEDER_DEPTH(1024),
-		.COUT_MAX(64),
-		.DATA_W(8),
-		.ACC_W(32),
-		.BIAS_DEPTH(256)
-	) u_cnn1d(
-	// cnn1d_ahbl_if
+	// Bus, SRAM, Wrapper CNN1D
+	soc_bus #(
+		.SRAM_PRELOAD(SRAM_PRELOAD)
+	) u_bus(
 		.HCLK(HCLK), .HRESETn(HRESETn),
-		.HSEL(1'b1),
-		.HADDR(cnn_haddr),
-		.HTRANS(cnn_htrans),
-		.HWRITE(cnn_hwrite),
-		.HSIZE(cnn_hsize),
-		.HREADY(cnn_hready),
-		.HWDATA(cnn_hwdata),
-	
-		.HRDATA(cnn_hrdata),
-		.HREADYOUT(cnn_hready_resp), .HRESP(cnn_hresp),
-		.o_irq(o_irq)
+		.HADDR  (HADDR), .HTRANS (HTRANS), .HWRITE(HWRITE), .HSIZE  (HSIZE), .HWDATA(HWDATA),
+		.HRDATA(HRDATA), .HREADY (HREADY), .HRESP  (HRESP), .o_irq  (o_irq)
 	);
-
 endmodule
 
 `default_nettype wire
