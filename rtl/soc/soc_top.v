@@ -34,7 +34,7 @@ module soc_top#(
 
 		// ngắt từ wrapper
 		.fence_i_vld(), .fence_d_vld(), .fence_rdy(1'b1),
-		.irq(1'b0), .soft_irq(1'b0), .timer_irq(1'b0),
+		.irq(o_irq), .soft_irq(1'b0), .timer_irq(1'b0),
 		.mhartid_val(32'd0), .eco_version(4'd0),
 
 		// Không dùng gỡ lỗi (DEBUG_SUPPORT = 0)

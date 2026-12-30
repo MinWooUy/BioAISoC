@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 
-// Testbench của soc_bú: đóng vai CPU, chạy MỘT chương trình gồm các lệnh đọc/ghi gửi liên tiếp nhau.
+// Testbench của soc_bus: đóng vai CPU, chạy MỘT chương trình gồm các lệnh đọc/ghi gửi liên tiếp nhau.
 //
 // Bus AHB-Lite là pipeline 2 tầng:
 //     chu kỳ      1          2          3
@@ -64,8 +64,9 @@ module tb_soc_bus;
 		cmd(WRITE, WORD, CNN + 32'h1_0000,   32'h5566_7788, "FMAP: ghi tung byte nen bus phai cho");
 		cmd(WRITE, WORD, SRAM + 4,           32'h99AA_BBCC, "SRAM phai doi lenh FMAP xong");
 		cmd(READ,  WORD, SRAM + 4,           32'h99AA_BBCC, "du lieu khong bi lan voi lenh FMAP");
+		cmd(WRITE, BYTE, CNN + 32'h1_0001,   32'h0000_EE00, "FMAP: chi ghi byte so 1, khong phai cho");
 		cmd(WRITE, WORD, CNN + 32'h10,       32'h0000_0002, "CTRL: doi bank FMAP de doc lai");
-		cmd(READ,  WORD, CNN + 32'h1_0000,   32'h5566_7788, "doc FMAP, bus lai phai cho");
+		cmd(READ,  WORD, CNN + 32'h1_0000,   32'h5566_EE88, "doc FMAP, bus lai phai cho");
 
 		// --- Địa chỉ trống, sát mép hai vùng
 		cmd(BAD,   WORD, SRAM + 32'h1_0000,  0,             "ngay sau o cuoi cua SRAM");
