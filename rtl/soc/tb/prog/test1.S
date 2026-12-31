@@ -9,3 +9,7 @@ _start:
 	sw x9, 4(x5)
 	j . # dừng tại chỗ
 	
+.data
+	.word 0x20001000, 42
+	.word 0x20001004, 8
+	.word 0
