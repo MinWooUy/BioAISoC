@@ -13,7 +13,7 @@ module tb_soc_top;
 	wire o_irq;
 
 	soc_top #(
-		.SRAM_PRELOAD("../../soc/tb/prog_soc_top.hex")   // tính từ rtl/accel/cnn1d
+		.SRAM_PRELOAD("../../soc/tb/prog/prog_soc_top.hex")   // tính từ rtl/accel/cnn1d
 	) dut (
 		.HCLK(HCLK), .HRESETn(HRESETn), .o_irq(o_irq)
 	);

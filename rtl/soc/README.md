@@ -7,7 +7,10 @@ Ghép CPU Hazard3, bus AHB-Lite, SRAM và bộ tăng tốc CNN1D thành một So
 | `soc_top.v` | CPU Hazard3 (1 cổng bus) + `soc_bus` |
 | `soc_bus.v` | Bộ chia bus + SRAM + `cnn1d_wrapper` |
 | `filelist.f` | Danh sách file của SoC và Hazard3 |
-| `tb/` | Ba testbench và chương trình `.hex` cho CPU |
+| `tb/` | Testbench |
+| `tb/prog/` | Chương trình cho CPU: `.S` và `.hex` cùng tên |
+
+File tự viết nằm trong `rtl/soc/`. File máy sinh ra (`.o`, `.elf`, `.vvp`) nằm trong `rtl/accel/cnn1d/sim/out/`, xóa lúc nào cũng được.
 
 ## Cài đặt
 
@@ -38,7 +41,7 @@ git -C rtl/cpu/hazard3 submodule update --init example_soc/libfpga
 
 ## Chạy testbench
 
-**Mọi lệnh từ đây trở xuống chạy trong `rtl/accel/cnn1d`**, vì đường dẫn trong `filelist.f` và file `.hex` tính từ đó. File sinh ra nằm trong `sim/out/`. Thư mục này không có trong git, nên sau khi clone phải tạo một lần:
+**Mọi lệnh từ đây trở xuống chạy trong `rtl/accel/cnn1d`**, vì đường dẫn trong `filelist.f` và file `.hex` tính từ đó. Thư mục `sim/out/` không có trong git, nên sau khi clone phải tạo một lần:
 ```
 mkdir sim\out
 ```
@@ -48,8 +51,9 @@ mkdir sim\out
 | `tb_cpu_sram` | CPU nạp lệnh, đọc, ghi SRAM. In cả ba tầng F, X, M | Thật |
 | `tb_soc_bus` | Bộ chia bus, SRAM, wrapper, lỗi địa chỉ, chân ngắt | Testbench đóng vai CPU |
 | `tb_soc_top` | Toàn bộ SoC | Thật |
+| `tb_test1` | Chương trình tập `test1`: cộng, trừ rồi ghi SRAM | Thật |
 
-Biên dịch rồi chạy, ví dụ `tb_cpu_sram`. Muốn chạy testbench khác thì đổi tên ở cả hai lệnh:
+Biên dịch rồi chạy, ví dụ `tb_cpu_sram`. Muốn chạy testbench khác thì thay mọi chỗ có `tb_cpu_sram`:
 ```
 iverilog -g2012 -s tb_cpu_sram -o sim/out/tb_cpu_sram.vvp -f filelist.f -f ../../soc/filelist.f ../../soc/tb/tb_cpu_sram.v
 vvp sim/out/tb_cpu_sram.vvp
@@ -80,25 +84,30 @@ vsim -gui -onfinish stop -lib sim/out/work -do "add wave -radix ascii addr_phase
 
 ## Viết chương trình cho CPU
 
-Viết assembly vào `rtl/soc/tb/prog.S`:
+Mỗi chương trình mới có ba file cùng tên: `tb/prog/<tên>.S`, `tb/prog/<tên>.hex` và `tb/tb_<tên>.v`. Dưới đây lấy `test1` làm ví dụ. Hai file `prog_cpu_sram.hex` và `prog_soc_top.hex` có từ trước, là mã máy viết tay nên không có `.S`.
+
+**1. Viết assembly** vào `rtl/soc/tb/prog/test1.S`. Chương trình bắt đầu ở nhãn `_start` và kết thúc bằng `j .`:
 ```
 .globl _start
-_start:                      # 0x2000_0000, lệnh đầu tiên CPU chạy
-    lui  x5, 0x20001         # x5 = 0x2000_1000
-    li   x6, 0x12345678
+_start:
+    lui  x5, 0x20001        # x5 = 0x2000_1000, nơi cất kết quả
+    li   x6, 25
     sw   x6, 0(x5)
-    j    .                   # dừng tại chỗ
+    j    .                  # dừng tại chỗ
+```
 
-.section .trap, "ax"         # 0x2000_0100, CPU nhảy tới đây khi có lỗi hoặc ngắt
-    csrr x12, mcause
+Nếu cần xử lý lỗi hoặc ngắt, thêm đoạn này vào cuối file. CPU nhảy tới đây, ở `0x2000_0100`:
+```
+.section .trap, "ax"
+    csrr x12, mcause        # nguyên nhân
     j    .
 ```
 
-Dịch ra `prog.hex`:
+**2. Dịch ra hex:**
 ```
-riscv64-unknown-elf-as -march=rv32i_zicsr -mabi=ilp32 ../../soc/tb/prog.S -o sim/out/prog.o
-riscv64-unknown-elf-ld -m elf32lriscv -Ttext=0x20000000 --section-start=.trap=0x20000100 sim/out/prog.o -o sim/out/prog.elf
-riscv64-unknown-elf-objcopy -O verilog --verilog-data-width=4 --change-addresses=-0x20000000 sim/out/prog.elf ../../soc/tb/prog.hex
+riscv64-unknown-elf-as -march=rv32i_zicsr -mabi=ilp32 ../../soc/tb/prog/test1.S -o sim/out/test1.o
+riscv64-unknown-elf-ld -m elf32lriscv -Ttext=0x20000000 --section-start=.trap=0x20000100 sim/out/test1.o -o sim/out/test1.elf
+riscv64-unknown-elf-objcopy -O verilog --verilog-data-width=4 --change-addresses=-0x20000000 sim/out/test1.elf ../../soc/tb/prog/test1.hex
 ```
 
 - `as`: dịch từng lệnh thành mã máy. Không thêm `c` vào `-march`: testbench đánh số lệnh theo 4 byte, lệnh nén 16 bit làm số sai.
@@ -107,10 +116,20 @@ riscv64-unknown-elf-objcopy -O verilog --verilog-data-width=4 --change-addresses
 
 Xem mã máy cạnh từng lệnh:
 ```
-riscv64-unknown-elf-objdump -d -M numeric sim/out/prog.elf
+riscv64-unknown-elf-objdump -d -M numeric sim/out/test1.elf
 ```
 
-Để testbench dùng chương trình mới, đổi tên file ở `PRELOAD_FILE` (`tb_cpu_sram.v`) hoặc `SRAM_PRELOAD` (`tb_soc_top.v`). Các giá trị testbench so sánh viết theo chương trình cũ, nên phải sửa theo.
+**3. Tạo testbench:** chép `tb/tb_cpu_sram.v` thành `tb/tb_test1.v` rồi sửa:
+
+| Chỗ sửa | Thành |
+|---|---|
+| Tên module | `tb_test1` |
+| `PRELOAD_FILE` | `"../../soc/tb/prog/test1.hex"` |
+| Các dòng `check_write(...)` | Địa chỉ và giá trị chương trình phải ghi |
+| `writes != 2` và `case (writes)` | Số lần ghi |
+| `cycle == 18` | Số chu kỳ đủ để chương trình chạy xong |
+
+**4. Chạy** như mục [Chạy testbench](#chạy-testbench), thay `tb_cpu_sram` bằng `tb_test1`.
 
 ## Cấu hình hiện tại
 

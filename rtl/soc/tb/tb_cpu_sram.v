@@ -42,7 +42,7 @@ module tb_cpu_sram;
 
 	ahb_sync_sram #(
 		.DEPTH(16384),
-		.PRELOAD_FILE("../../soc/tb/prog_cpu_sram.hex") // Tính từ rtl/accel/cnn1d
+		.PRELOAD_FILE("../../soc/tb/prog/prog_cpu_sram.hex") // Tính từ rtl/accel/cnn1d
 	) u_sram(
 		.clk(HCLK), .rst_n(HRESETn),
 		.ahbls_hready_resp(HREADY), .ahbls_hready(HREADY), .ahbls_hresp(HRESP),
