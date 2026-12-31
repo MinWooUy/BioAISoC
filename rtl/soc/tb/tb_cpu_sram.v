@@ -74,11 +74,42 @@ module tb_cpu_sram;
 			d_addr <= HADDR;
 		end
 	
+	// Ba tầng của Hazard3, READONLY
+	wire x_valid = !u_cpu.core.d_starved; // Tầng X - đang có lệnh
+	wire x_done = x_valid && !u_cpu.core.x_stall; // Lệnh ở tầng X rẽ sang M
+	reg m_valid;
+	reg [31:0] m_pc;
+
+	always @(posedge HCLK) begin
+		if(!HRESETn) m_valid <= 1'b0;
+		else if(!u_cpu.core.m_stall) begin
+			m_valid <= x_done;
+			m_pc <= u_cpu.core.d_pc;
+		end
+	end
+
 	integer cycle = 1, writes = 0, errors = 0;
 	reg [8*17-1:0] addr_phase, data_phase;      // chữ để in và để xem trên dạng sóng
 
 	always @(a_op or HADDR)  describe(a_op, HADDR, addr_phase);
 	always @(d_op or d_addr) describe(d_op, d_addr, data_phase);
+
+	reg[8*3 - 1:0] f_text, x_text, m_text; // Số thứ tự lệnh ở mỗi tầng
+
+	always @(d_op or d_addr)
+		stage(d_op == FETCH, d_addr, f_text);
+	always @(x_valid or u_cpu.core.d_pc)
+		stage(x_valid, u_cpu.core.d_pc, x_text);
+	always @(m_valid or m_pc)
+		stage(m_valid, m_pc, m_text);
+
+	task stage;
+		input valid;
+		input [31:0] pc;
+		output [8*3-1:0] text;
+		if(valid) $sformat(text, "#%2d", (pc - SRAM)/4 + 1);
+		else text = " - ";
+	endtask
 
 	task describe;
 		input  [1:0]  op;
@@ -103,12 +134,12 @@ module tb_cpu_sram;
 
 	initial begin
 		$display("");
-		$display("chu ky | pha dia chi       | pha du lieu       | HREADY HRESP | pha du lieu lam gi");
+		$display("chu ky | pha dia chi       | pha du lieu       | HREADY HRESP |  F  |  X  |  M  | pha du lieu lam gi");	
 	end
 
 	always @(posedge HCLK) if (HRESETn) begin
 		cycle <= cycle + 1;
-		$write("%5d  | %s | %s |   %b      %b   | ", cycle, addr_phase, data_phase, HREADY, HRESP);
+		$write("%5d  | %s | %s |   %b      %b   | %s | %s | %s | ", cycle, addr_phase, data_phase, HREADY, HRESP, f_text, x_text, m_text);		
 		if (HREADY) case (d_op)
 			FETCH: if (^HRDATA === 1'bx) $write("nap truoc qua cuoi chuong trinh, CPU se bo");
 			       else                  $write("CPU nhan lenh #%0d: %h", (d_addr - SRAM)/4 + 1, HRDATA);
